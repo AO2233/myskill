@@ -12,6 +12,7 @@ if [[ ${1:-} == --uninstall ]]; then
     [[ -L $skills/$n ]] && rm "$skills/$n" && echo "unlinked $skills/$n"
   done
   [[ -L ~/.local/bin/job ]] && rm ~/.local/bin/job && echo "unlinked ~/.local/bin/job"
+  rm -f ~/.local/share/applications/job-top.desktop
   mode=remove
 else
   mkdir -p "$skills" ~/.local/bin
@@ -25,6 +26,13 @@ else
   done
   chmod +x "$repo/skills/job/job.py"
   ln -sf "$skills/job/job.py" ~/.local/bin/job && echo "linked ~/.local/bin/job"
+  if command -v gnome-terminal >/dev/null; then       # app launcher entry: search "jobs"
+    mkdir -p ~/.local/share/applications
+    printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=jobs' 'Comment=Live view of long-running jobs (job top)' \
+      "Exec=gnome-terminal --title=jobs --geometry=112x32 -- $HOME/.local/bin/job top" 'Icon=utilities-system-monitor' \
+      'Terminal=false' 'Categories=System;Monitor;' 'Keywords=job;top;progress;download;' \
+      > ~/.local/share/applications/job-top.desktop && echo "added app launcher entry: jobs"
+  fi
   mode=add
 fi
 

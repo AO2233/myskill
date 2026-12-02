@@ -58,7 +58,7 @@ You don't need to do anything for these.
 | Where | What you get |
 |---|---|
 | Claude's background Bash | Every `run_in_background` command is rewritten into `job run`. Its description becomes the job name. Claude is still told when the job ends. |
-| `job top` window | Opens by itself the first time a job starts. One window, shared by all sessions. |
+| `job top` window | Opens by itself when a job starts and no window is open. One window, shared by all sessions. Closed it? Run `job top` in any terminal, or search **jobs** in your app launcher. |
 | Claude Code status line | One colored line: `● train-lora 41% 5m56s · ✗ unit-tests failed (exit 1)`. Needs a one-line hook-up, see below. |
 | Claude's context | Every prompt gets `Live job status: …`. New and compacted sessions get the jobs still running, so Claude answers "how far along?" from facts. |
 | Questions | A job waiting at `[Y/n]`, `(yes/no)`, `password:` or a line ending in `?` shows a yellow `?` "needs input" within 5 s and sends a notification. Answer it by selecting it in `job top` and pressing Enter, or with `job send ID y`. |
