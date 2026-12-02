@@ -9,7 +9,7 @@ description: Long-running work (downloads, installs, builds, training, servers, 
 
 ## Automatic
 
-- **Background Bash becomes a job.** A PreToolUse hook rewrites every `run_in_background` call into `job run`. The Bash `description` becomes the job name, so write it as a short name the user will recognize. Commands starting with `sleep`, `tail`, `watch`, `until`, `while`, `wait` or `job` are left alone. The harness still notifies you on completion: `job run` follows the output and exits with the job's code.
+- **Background Bash becomes a job**, and so does foreground Bash that is known to take long (installs, builds, downloads, `git clone`, training). A PreToolUse hook rewrites it into `job run`; you still get the output and exit code, and a Bash timeout only stops following. The Bash `description` becomes the job name, so write it as a short name the user will recognize. Commands starting with `sleep`, `tail`, `watch`, `until`, `while`, `wait` or `job` are left alone. The harness still notifies you on completion: `job run` follows the output and exits with the job's code.
 - **Live status in context.** Each user prompt gets a `Live job status: …` line; a new or compacted session gets the jobs still running. Answer progress questions from it or from `job ls`, never from memory.
 - **Visible to the user.** The first job opens one `job top` window; the status line shows jobs; notifications fire on done, failed (with the error line) and stalled.
 
@@ -22,6 +22,7 @@ job ls [--json]
 job log <id|name> [-n 40] [-f]      # cleaned output: no colors, \r redraws collapsed
 job wait <id> [--timeout 600]       # 0 done · exit code failed · 2 stalled · 124 timeout
 job stop|pause|resume <id>
+job rerun <id> [-- CMD]             # again in the same dir; optionally a new command
 job send <id> y                     # type "y" + Enter into the job's terminal; --raw '\x03' = Ctrl-C
 job attach <id>                     # the job's real terminal (tmux); ctrl-b d to leave
 job top                             # ↑↓/jk select · enter = open the job's terminal (ctrl-b d back) · p pause · x x stop · q quit

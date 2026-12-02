@@ -57,7 +57,7 @@ You don't need to do anything for these.
 
 | Where | What you get |
 |---|---|
-| Claude's background Bash | Every `run_in_background` command is rewritten into `job run`. Its description becomes the job name. Claude is still told when the job ends. |
+| Claude's Bash | Every `run_in_background` command, and every foreground command known to take long (installs, builds, downloads, `git clone`, training), is rewritten into `job run`. Its description becomes the job name. Claude still gets the output and exit code, and a Bash timeout only kills the follower, not the job. |
 | `job top` window | Opens by itself when a job starts and no window is open. One window, shared by all sessions. Closed it? Run `job top` in any terminal, or search **jobs** in your app launcher. |
 | Claude Code status line | One colored line: `● train-lora 41% 5m56s · ✗ unit-tests failed (exit 1)`. Needs a one-line hook-up, see below. |
 | Claude's context | Every prompt gets `Live job status: …`. New and compacted sessions get the jobs still running, so Claude answers "how far along?" from facts. |
@@ -76,6 +76,7 @@ job wait ID [--timeout S]        # exit 0 done · job's code failed · 2 stalled
 job pause|resume|stop ID         # ID can be a unique prefix or the job name
 job send ID [TEXT]               # type TEXT + Enter into the job's terminal; --raw: no Enter, '\x03' = Ctrl-C
 job attach ID                    # open the job's terminal (tmux); ctrl-b d to leave
+job rerun ID [-- CMD]            # run it again in the same dir, optionally with a new command
 ```
 
 In `job top`:
@@ -86,6 +87,7 @@ In `job top`:
 | `Enter` | open the job's real terminal full screen (it's a tmux window): answer `[Y/n]`, type a password, press Ctrl-C, scroll back. `Ctrl-b d` comes back to the list |
 | `p` | pause or resume |
 | `x` `x` | stop (press twice) |
+| `r` | rerun an ended job |
 | `q` | quit |
 
 Examples:
@@ -146,6 +148,7 @@ Set `"refreshInterval": 10` on `statusLine` in `settings.json` so it keeps movin
 ### Good to know
 
 - Jobs end when you log out. Run `loginctl enable-linger` if you want them to survive.
+- Pagers are off inside jobs (`PAGER=cat`, `GIT_PAGER=cat`, `SYSTEMD_PAGER=cat`), so `git log` or `systemctl status` can't sit waiting for a key.
 - Already a tmux user? Jobs live on their own socket: `tmux -L job attach` shows them all. Non-interactive flags (`-y`, `--yes`) are still the easier path than answering prompts.
 - Stopping Claude's background task only stops following the output. The job keeps running; use `job stop` to end it.
 - Leave a window without spawning one: `JOB_NO_WINDOW=1`. Change the stall threshold: `JOB_STALL=600` (seconds).

@@ -9,6 +9,7 @@
   job log ID [-n N] [-f]                cleaned output (colors stripped, \\r redraws collapsed)
   job wait ID [--timeout S]             0 done · exit code failed · 2 stalled · 124 timeout
   job stop|pause|resume ID
+  job rerun ID [-- CMD]                 run it again (same name and dir), optionally with a new command
   job send ID [TEXT]                    type TEXT + Enter into the job's terminal (answers y/N prompts; --raw: no Enter)
   job hook pre|session|prompt           Claude Code hooks (hook JSON on stdin)
 
@@ -559,7 +560,7 @@ def snapshot(now=None):
                     job["state"] = "running" if wins.get(jid) == "alive" else "lost"
             log = os.path.join(d, "out.log")
             lines = clean_lines(tail_bytes(log))
-            nonempty = [l for l in lines if l.strip()]
+            nonempty = [l for l in lines if l.strip() and not l.startswith("[job] ")]
             job["last"] = nonempty[-1][:200] if nonempty else ""
             if job["state"] in ("running", "paused"):
                 job["progress"] = aria2c_probe(meta) or parse_progress(lines)
@@ -720,6 +721,7 @@ def cmd_exec(a):
             env[k] = os.environ[k]
     for k in ("COLUMNS", "LINES"):
         env.pop(k, None)
+    env.update(PAGER="cat", GIT_PAGER="cat", SYSTEMD_PAGER="cat", MANPAGER="cat")  # a pager would wait forever
     log = os.path.join(d, "out.log")
     if os.environ.get("TMUX_PANE"):
         subprocess.run(TMUX + ["pipe-pane", "-o", "-t", os.environ["TMUX_PANE"], f"cat >> {shlex.quote(log)}"])
@@ -800,6 +802,23 @@ def attach(jid):
                     print(f"[job {jid}] its terminal is gone without an exit record")
                     return 1
         time.sleep(0.5)
+
+
+def cmd_rerun(a):
+    """Run a job again, as it was or with a new command, in the same directory and under the same name."""
+    jid = resolve(a.id)
+    meta = read_json(os.path.join(job_dir(jid), "meta.json"))
+    new = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if meta.get("aria2") and not new:
+        target = meta.get("target", "")
+        return cmd_get(argparse.Namespace(urls=meta["display"].split()[1:], dir=os.path.dirname(target),
+                                          out=os.path.basename(target), name=meta["name"], header=None,
+                                          detach=a.detach, no_window=False, session=meta.get("session")))
+    os.chdir(meta["cwd"])
+    shell = os.environ.get("SHELL") or "/bin/bash"
+    cmd = [shell, "-c", " ".join(new)] if new else meta["cmd"]
+    return cmd_run(argparse.Namespace(cmd=cmd, name=meta["name"], id=None, detach=a.detach, no_window=False,
+                                      session=meta.get("session")))
 
 
 def cmd_ls(a):
@@ -978,18 +997,25 @@ def cmd_top(a):
 # ------------------------------------------------------------------ Claude Code hooks
 SKIP = re.compile(r"^\s*(sleep|tail|watch|until|while|wait|job|" + re.escape(os.path.expanduser("~/.local/bin/job")) + r"|"
                   + re.escape(SELF) + r")\b")
+LONG = re.compile(r"(^|[;&|(]\s*)(sudo\s+(-\S+\s+)*|env\s+(\w+=\S*\s+)*|time\s+|nice\s+)?("
+                  r"uv (pip install|sync|add|tool install)|pip3? install|python3? -m pip install|(npm|pnpm) (i|install|ci)\b"
+                  r"|apt(-get)? (install|upgrade|full-upgrade|dist-upgrade)|cargo (build|install)|make\b|cmake --build"
+                  r"|ninja\b|go build|docker (build|pull)|aria2c|wget|curl\s.*-[oO]|hf download|huggingface-cli download"
+                  r"|git clone|rsync|yt-dlp|ollama pull|accelerate launch|torchrun|python3? \S*train\S*\.py)")
 BIG_DOWNLOAD = re.compile(r"(^|[;&|(]\s*|\bsudo\s+)(aria2c|wget|curl\s.*-[oO]|hf download|huggingface-cli download)\b")
 
 
 def hook_pre(data):
-    """PreToolUse(Bash): background commands become jobs, so nothing long runs untracked."""
+    """PreToolUse(Bash): background commands, and foreground ones that are known to take long, become jobs."""
     ti = data.get("tool_input") or {}
     cmd = ti.get("command") or ""
     if data.get("tool_name") != "Bash" or not cmd.strip() or SKIP.search(cmd):
         return
     hint = " Large downloads: prefer `job get URL -d DIR` (shared aria2 queue, exact progress, resumes, no duplicates)." \
-        if BIG_DOWNLOAD.search(cmd) else ""
-    if not ti.get("run_in_background"):
+        if BIG_DOWNLOAD.search(re.sub(r"'[^']*'|\"[^\"]*\"", "''", cmd)) else ""
+    background = ti.get("run_in_background")
+    bare = re.sub(r"'[^']*'|\"[^\"]*\"", "''", cmd)          # quoted text is data, not commands
+    if not background and not LONG.search(bare):
         if hint:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": hint.strip()}}))
         return
@@ -1001,7 +1027,8 @@ def hook_pre(data):
                             f"--session {(data.get('session_id') or '')[:8]} -- {shlex.quote(shell)} -c {shlex.quote(cmd)}")
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "updatedInput": new,
-        "additionalContext": f"Runs as job {jid} (systemd unit job-{jid}); it survives this session. "
+        "additionalContext": f"Runs as job {jid} (tmux window + scope job-{jid}); the user sees it in `job top`, and it "
+                             f"survives this session{'' if background else ' and a Bash timeout (only the output follower dies)'}. "
                              f"`job ls`, `job log {jid}`, `job send {jid} y` (answer a prompt), `job stop {jid}`.{hint}"}}))
 
 
@@ -1086,6 +1113,10 @@ def main():
     for verb in ("stop", "pause", "resume"):
         sub.add_parser(verb).add_argument("id")
     sub.add_parser("hook").add_argument("event", choices=["pre", "session", "prompt"])
+    rr = sub.add_parser("rerun")
+    rr.add_argument("id")
+    rr.add_argument("-d", "--detach", action="store_true")
+    rr.add_argument("cmd", nargs=argparse.REMAINDER)
     sd = sub.add_parser("send")
     sd.add_argument("id")
     sd.add_argument("text", nargs="*")
@@ -1096,7 +1127,7 @@ def main():
                "log": cmd_log, "wait": cmd_wait,
                "attach": lambda a: open_terminal(resolve(a.id)) if sys.stdout.isatty() else attach(resolve(a.id)),
                "stop": lambda a: control(resolve(a.id), "stop"), "pause": lambda a: control(resolve(a.id), "pause"),
-               "resume": lambda a: control(resolve(a.id), "resume"), "hook": cmd_hook, "send": cmd_send}[a.sub]
+               "resume": lambda a: control(resolve(a.id), "resume"), "hook": cmd_hook, "send": cmd_send, "rerun": cmd_rerun}[a.sub]
     sys.exit(handler(a) or 0)
 
 

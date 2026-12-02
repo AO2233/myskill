@@ -96,7 +96,7 @@ class JobTop(App):
     #vitals {{ width: 1fr; }}
     #keys {{ width: auto; }}
     """
-    BINDINGS = [("q", "quit", "quit"), ("p", "pause", "pause"), ("x", "stop", "stop"), ("i", "open", "open"),
+    BINDINGS = [("q", "quit", "quit"), ("p", "pause", "pause"), ("x", "stop", "stop"), ("i", "open", "open"), ("r", "rerun", "rerun"),
                 ("j", "down", ""), ("k", "up", "")]
     COLUMNS = (("", "st", 1), ("NAME", "name", 20), ("PROGRESS", "prog", 19), ("", "detail", 22),
                ("RATE", "rate", 10), ("ETA", "eta", 6), ("AGE", "age", 6))
@@ -262,7 +262,7 @@ class JobTop(App):
             t.append(warn, style=f"bold {RED}")
         else:
             wide = self.size.width >= 100
-            for k, d in (("↑↓", "select"), ("enter", "terminal"), ("p", "pause"), ("x", "stop"), ("q", "quit")):
+            for k, d in (("↑↓", "select"), ("enter", "terminal"), ("p", "pause"), ("x", "stop"), ("r", "rerun"), ("q", "quit")):
                 t.append(k, style="bold")
                 t.append(f" {d}   " if wide else "  ", style=MUTED)
         self.query_one("#keys", Static).update(t)
@@ -280,6 +280,14 @@ class JobTop(App):
         with self.suspend():
             job.open_terminal(j["id"])
         self.load()
+
+    def action_rerun(self):
+        j = self.selected()
+        if not j or j["state"] in ("running", "paused", "queued"):
+            self.flash("rerun works on ended jobs (stop it first)")
+            return
+        self.run_worker(lambda: subprocess.run([job.SELF, "rerun", "-d", j["id"]], capture_output=True), thread=True)
+        self.set_timer(1.5, self.load)
 
     def on_data_table_row_selected(self, _):
         self.action_open()
