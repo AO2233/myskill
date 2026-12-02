@@ -41,7 +41,7 @@ Claude often starts work that takes minutes or hours: model downloads, `uv sync`
 │ ●  build-llama     ━━━━━━━━           40%  95/240                            2m25s  1m34s │
 │ ●  comfyui         running                Serving HTTP on 0.0.0.0 port 8189        1m34s │
 │ ‖  render-batch    paused                 frame 2/500 written                      1m34s │
-│ ?  apt-upgrade     needs input            press i to answer                         3m2s │
+│ ?  apt-upgrade     needs input            enter to answer                           3m2s │
 │ ✗  unit-tests      exit 1                 FAILED tests/test_io.py::test_roundtrip   1m28s │
 │ ✓  tokenizer       done in 2s                                                      1m29s │
 ╰──────────────────────────────────────────────────── 5 running · 1 paused · 1 failed ─╯
