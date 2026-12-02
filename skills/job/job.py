@@ -8,6 +8,7 @@
   job log ID [-n N] [-f]                cleaned output (colors stripped, \\r redraws collapsed)
   job wait ID [--timeout S]             0 done · exit code failed · 2 stalled · 124 timeout
   job stop|pause|resume ID
+  job send ID [TEXT]                    type TEXT + Enter into the job's terminal (answers y/N prompts; --raw: no Enter)
   job hook pre|session|prompt           Claude Code hooks (hook JSON on stdin)
 
 Jobs outlive the shell, the Claude session and its context; they end on logout (no linger).
@@ -21,6 +22,7 @@ import os
 import pty
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -466,6 +468,10 @@ def resolve(ref):
     return max(hits, key=lambda i: os.path.getmtime(os.path.join(STATE, i, "meta.json")))
 
 
+PROMPT = re.compile(r"\[[yn]/[yn]\]|\([yn]/[yn]\)|\(yes/no[^)]*\)|\[yes/no\]|password[^:\n]*:\s*$|passphrase[^:\n]*:\s*$"
+                    r"|\?\s*$|press (enter|return|any key)", re.I)
+
+
 def _activity(d, now, counters, job):
     """Track the last time anything moved; derive rates and a fallback ETA. Persists in probe.json."""
     pf = os.path.join(d, "probe.json")
@@ -488,7 +494,14 @@ def _activity(d, now, counters, job):
         if job["eta"] is None and len(hist) > 1 and hist[-1][1] > hist[0][1] and hist[-1][0] - hist[0][0] > 20:
             job["eta"] = (1 - prog["frac"]) * (hist[-1][0] - hist[0][0]) / (hist[-1][1] - hist[0][1])
     probe["hist"] = hist[-40:]
-    job["stalled"] = job["state"] == "running" and now - probe["active"] > STALL and job["elapsed"] > STALL
+    job["asking"] = job["state"] == "running" and bool(PROMPT.search(job["last"])) and now - probe["active"] > 5
+    if job["asking"] and not probe.get("ask_told"):
+        notify(f"? {job['name']} needs input", f"{job['last']}\nanswer: job top → i, or job send {job['id']} TEXT")
+        probe["ask_told"] = True
+    elif not job["asking"]:
+        probe.pop("ask_told", None)
+    job["stalled"] = job["state"] == "running" and not job["asking"] and job["kind"] != "serve" \
+        and now - probe["active"] > STALL and job["elapsed"] > STALL
     if job["stalled"] and not probe.get("stall_told"):
         notify(f"! {job['name']} stalled", f"no activity for {dur(now - probe['active'])}\n{job['last']}")
         probe["stall_told"] = True
@@ -525,7 +538,7 @@ def snapshot(now=None):
                "session": meta.get("session"), "started": meta["started"], "ended": ended,
                "elapsed": (ended or now) - meta["started"], "code": ex["code"] if ex else None,
                "error": (ex or {}).get("error", ""), "progress": None, "last": "", "rx_rate": None, "eta": None,
-               "stalled": False, "note": ""}
+               "stalled": False, "asking": False, "note": ""}
         if ex:
             job["state"] = "done" if ex["code"] == 0 else "stopped" if ex.get("stopped") else "failed"
         if meta.get("aria2"):                                    # shared download queue
@@ -580,11 +593,11 @@ def snapshot(now=None):
     return jobs
 
 
-GLYPH = {"running": "●", "queued": "○", "paused": "‖", "done": "✓", "failed": "✗", "stopped": "■", "lost": "?"}
+GLYPH = {"running": "●", "queued": "○", "paused": "‖", "done": "✓", "failed": "✗", "stopped": "■", "lost": "∅"}
 
 
 def glyph(j):
-    return "!" if j["stalled"] else GLYPH[j["state"]]
+    return "?" if j.get("asking") else "!" if j["stalled"] else GLYPH[j["state"]]
 
 
 def one_line(j, now=None):
@@ -595,7 +608,9 @@ def one_line(j, now=None):
     if st in ("running", "paused", "queued"):
         if j["progress"]:
             bits.append(f"{j['progress']['frac'] * 100:.0f}%")
-        if j["stalled"]:
+        if j.get("asking"):
+            bits.append(f"asks: {j['last'][-80:]}")
+        elif j["stalled"]:
             bits.append("stalled")
         elif st != "running":
             bits.append(st)
@@ -726,8 +741,25 @@ def cmd_exec(a):
             pass
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, forward)
+    fifo = os.path.join(d, "in")                    # `job send` / job top write here; it goes to the pty as typed input
+    try:
+        os.mkfifo(fifo, 0o600)
+    except FileExistsError:
+        pass
+    inp = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)  # RDWR: never sees EOF when a writer leaves
     with open(os.path.join(d, "out.log"), "ab", buffering=0) as log:
         while True:
+            try:
+                ready, _, _ = select.select([master, inp], [], [])
+            except InterruptedError:
+                continue
+            if inp in ready:
+                try:
+                    os.write(master, os.read(inp, 4096))
+                except OSError:
+                    pass
+            if master not in ready:
+                continue
             try:
                 chunk = os.read(master, 65536)
             except InterruptedError:
@@ -737,6 +769,11 @@ def cmd_exec(a):
             if not chunk:
                 break
             log.write(chunk)
+    os.close(inp)
+    try:
+        os.remove(fifo)
+    except OSError:
+        pass
     _, status = os.waitpid(pid, 0)
     code = os.waitstatus_to_exitcode(status)
     code = code if code >= 0 else 128 - code
@@ -879,6 +916,29 @@ def control(jid, verb):
     return subprocess.run(["systemctl", "--user", "freeze" if verb == "pause" else "thaw", unit]).returncode
 
 
+def send(jid, data):
+    """Type `data` into a running job's terminal."""
+    path = os.path.join(job_dir(jid), "in")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        raise RuntimeError("no input channel (job ended, is a download, or started before `job send` existed)")
+    try:
+        os.write(fd, data.encode())
+    finally:
+        os.close(fd)
+
+
+def cmd_send(a):
+    text = " ".join(a.text)
+    data = text if a.raw else text + "\r"
+    try:
+        send(resolve(a.id), data.encode().decode("unicode_escape") if a.raw else data)
+    except RuntimeError as e:
+        sys.exit(f"job send: {e}")
+    return 0
+
+
 def prune():
     now = time.time()
     for jid in all_ids():
@@ -944,7 +1004,7 @@ def hook_pre(data):
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "updatedInput": new,
         "additionalContext": f"Runs as job {jid} (systemd unit job-{jid}); it survives this session. "
-                             f"`job ls`, `job log {jid}`, `job stop {jid}`.{hint}"}}))
+                             f"`job ls`, `job log {jid}`, `job send {jid} y` (answer a prompt), `job stop {jid}`.{hint}"}}))
 
 
 def context_lines(only_active=False):
@@ -1028,12 +1088,16 @@ def main():
     for verb in ("stop", "pause", "resume"):
         sub.add_parser(verb).add_argument("id")
     sub.add_parser("hook").add_argument("event", choices=["pre", "session", "prompt"])
+    sd = sub.add_parser("send")
+    sd.add_argument("id")
+    sd.add_argument("text", nargs="*")
+    sd.add_argument("--raw", action="store_true", help="no Enter; backslash escapes allowed, e.g. '\\x03' for Ctrl-C")
     a = ap.parse_args()
     os.makedirs(STATE, exist_ok=True)
     handler = {"run": cmd_run, "get": cmd_get, "_exec": cmd_exec, "_aria2d": cmd_aria2d, "ls": cmd_ls, "top": cmd_top,
                "log": cmd_log, "wait": cmd_wait, "attach": lambda a: attach(resolve(a.id)),
                "stop": lambda a: control(resolve(a.id), "stop"), "pause": lambda a: control(resolve(a.id), "pause"),
-               "resume": lambda a: control(resolve(a.id), "resume"), "hook": cmd_hook}[a.sub]
+               "resume": lambda a: control(resolve(a.id), "resume"), "hook": cmd_hook, "send": cmd_send}[a.sub]
     sys.exit(handler(a) or 0)
 
 

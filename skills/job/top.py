@@ -13,7 +13,7 @@ import time
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
-from textual.widgets import DataTable, Static
+from textual.widgets import DataTable, Input, Static
 
 spec = importlib.util.spec_from_file_location("job", os.path.join(os.path.dirname(os.path.realpath(__file__)), "job.py"))
 job = importlib.util.module_from_spec(spec)
@@ -95,9 +95,11 @@ class JobTop(App):
     #bar {{ height: 1; padding: 0 1; background: ansi_default; }}
     #vitals {{ width: 1fr; }}
     #keys {{ width: auto; }}
+    #send {{ dock: bottom; display: none; background: ansi_default; border: none; padding: 0; color: {YELLOW}; }}
+    #send.-on {{ display: block; }}
     """
-    BINDINGS = [("q", "quit", "quit"), ("escape", "quit", "quit"), ("p", "pause", "pause"), ("x", "stop", "stop"),
-                ("j", "down", ""), ("k", "up", "")]
+    BINDINGS = [("q", "quit", "quit"), ("escape", "back", "back"), ("p", "pause", "pause"), ("x", "stop", "stop"),
+                ("i", "type", "type"), ("enter", "type", "type"), ("j", "down", ""), ("k", "up", "")]
     COLUMNS = (("", "st", 1), ("NAME", "name", 20), ("PROGRESS", "prog", 19), ("", "detail", 22),
                ("RATE", "rate", 10), ("ETA", "eta", 6), ("AGE", "age", 6))
 
@@ -106,6 +108,7 @@ class JobTop(App):
             yield DataTable(cursor_type="row", cell_padding=1, cursor_foreground_priority="renderable")
         with Vertical(id="out"):
             yield Static(id="log")
+            yield Input(id="send", compact=True)
         with Horizontal(id="bar"):
             yield Static(id="vitals")
             yield Static(id="keys")
@@ -149,10 +152,10 @@ class JobTop(App):
                     t.update_cell(j["id"], key, value)
         counts = {}
         for j in jobs:
-            s = "stalled" if j["stalled"] else j["state"]
+            s = "asking" if j.get("asking") else "stalled" if j["stalled"] else j["state"]
             counts[s] = counts.get(s, 0) + 1
         self.query_one("#jobs").border_subtitle = " · ".join(
-            f"{counts[s]} {s}" for s in ("running", "queued", "paused", "stalled", "failed") if counts.get(s))
+            f"{counts[s]} {s}" for s in ("running", "queued", "paused", "asking", "stalled", "failed") if counts.get(s))
         self.show_vitals(vitals)
         self.show_log()
 
@@ -162,6 +165,8 @@ class JobTop(App):
 
     # ---------------------------------------------------------- rendering
     def glyph(self, j):
+        if j.get("asking"):
+            return Text("?", style=f"bold {YELLOW}")
         if j["stalled"]:
             return Text("!", style=f"bold {YELLOW}")
         if j["state"] == "running":
@@ -189,6 +194,8 @@ class JobTop(App):
             detail = Text(j["note"] or j["last"], style=MUTED)
         if j["stalled"]:
             detail = Text("stalled", style=YELLOW)
+        if j.get("asking"):
+            prog, detail = Text("needs input", style=f"bold {YELLOW}"), Text("press i to answer", style=YELLOW)
         if not ended:
             if j["rx_rate"]:
                 rate = Text(f"{job.human(j['rx_rate'])}/s", style=SKY, justify="right")
@@ -213,7 +220,7 @@ class JobTop(App):
             return
         out.border_title = j["name"]
         out.border_subtitle = f"{j['cmd'][:80]}  ·  {j['cwd'].replace(os.path.expanduser('~'), '~')}"
-        room = max(1, out.size.height - 2)
+        room = max(1, out.size.height - 2 - (1 if self.query_one("#send").has_class("-on") else 0))
         meta = job.read_json(os.path.join(job.job_dir(j["id"]), "meta.json")) or {}
         if meta.get("aria2"):
             lines = [f"→ {meta.get('target', '')}", f"  {j['cmd'][4:]}"] + ([j["error"]] if j["error"] else [])
@@ -250,7 +257,7 @@ class JobTop(App):
             t.append(warn, style=f"bold {RED}")
         else:
             wide = self.size.width >= 100
-            for k, d in (("↑↓", "select"), ("p", "pause"), ("x", "stop"), ("q", "quit")):
+            for k, d in (("↑↓", "select"), ("i", "type"), ("p", "pause"), ("x", "stop"), ("q", "quit")):
                 t.append(k, style="bold")
                 t.append(f" {d}   " if wide else "  ", style=MUTED)
         self.query_one("#keys", Static).update(t)
@@ -258,6 +265,41 @@ class JobTop(App):
     # ---------------------------------------------------------- actions
     def action_down(self):
         self.query_one(DataTable).action_cursor_down()
+
+    def action_type(self):
+        """Open a one-line input that types into the selected job's terminal."""
+        j = self.selected()
+        box = self.query_one("#send", Input)
+        if not j or j["state"] != "running" or not os.path.exists(os.path.join(job.job_dir(j["id"]), "in")):
+            self.show_keys("this job takes no input")
+            self.set_timer(2.5, self.show_keys)
+            return
+        box.password = bool(re.search(r"password|passphrase", j["last"], re.I))
+        box.placeholder = f"type into {j['name']} · Enter sends · Esc cancels"
+        box.value, box.target = "", j["id"]
+        box.add_class("-on")
+        box.focus()
+        self.show_log()
+
+    def on_input_submitted(self, ev):
+        box = ev.input
+        try:
+            job.send(box.target, box.value + "\r")
+        except RuntimeError as e:
+            self.show_keys(str(e)[:60])
+            self.set_timer(3, self.show_keys)
+        self.action_back()
+        self.set_timer(0.6, self.load)
+
+    def action_back(self):
+        box = self.query_one("#send", Input)
+        if box.has_class("-on"):
+            box.remove_class("-on")
+            box.value = ""
+            self.query_one(DataTable).focus()
+            self.show_log()
+        else:
+            self.exit()
 
     def action_up(self):
         self.query_one(DataTable).action_cursor_up()

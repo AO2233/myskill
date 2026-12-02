@@ -41,7 +41,7 @@ Claude often starts work that takes minutes or hours: model downloads, `uv sync`
 │ ●  build-llama     ━━━━━━━━           40%  95/240                            2m25s  1m34s │
 │ ●  comfyui         running                Serving HTTP on 0.0.0.0 port 8189        1m34s │
 │ ‖  render-batch    paused                 frame 2/500 written                      1m34s │
-│ !  apt-upgrade     running                stalled                                   3m2s │
+│ ?  apt-upgrade     needs input            press i to answer                         3m2s │
 │ ✗  unit-tests      exit 1                 FAILED tests/test_io.py::test_roundtrip   1m28s │
 │ ✓  tokenizer       done in 2s                                                      1m29s │
 ╰──────────────────────────────────────────────────── 5 running · 1 paused · 1 failed ─╯
@@ -61,7 +61,8 @@ You don't need to do anything for these.
 | `job top` window | Opens by itself the first time a job starts. One window, shared by all sessions. |
 | Claude Code status line | One colored line: `● train-lora 41% 5m56s · ✗ unit-tests failed (exit 1)`. Needs a one-line hook-up, see below. |
 | Claude's context | Every prompt gets `Live job status: …`. New and compacted sessions get the jobs still running, so Claude answers "how far along?" from facts. |
-| Desktop notifications | Sent when a job is done, failed (with the error line), or stalled. Stalled means no output, CPU, disk or network for 3 minutes, usually a `[y/N]` prompt. |
+| Questions | A job waiting at `[Y/n]`, `(yes/no)`, `password:` or a line ending in `?` shows a yellow `?` "needs input" within 5 s and sends a notification. Answer it with `i` in `job top` (hidden for passwords) or `job send ID y`. |
+| Desktop notifications | Sent when a job is done, failed (with the error line), needs input, or stalled. Stalled means no output, CPU, disk or network for 3 minutes; servers are exempt. |
 
 ### Commands
 
@@ -73,6 +74,7 @@ job top                          # the live window
 job log ID [-n 40] [-f]          # cleaned output (no colors, \r redraws collapsed)
 job wait ID [--timeout S]        # exit 0 done · job's code failed · 2 stalled · 124 timeout
 job pause|resume|stop ID         # ID can be a unique prefix or the job name
+job send ID [TEXT]               # type TEXT + Enter into the job's terminal; --raw: no Enter, '\x03' = Ctrl-C
 ```
 
 In `job top`:
@@ -80,6 +82,7 @@ In `job top`:
 | Key | Action |
 |---|---|
 | `↑` `↓` / `j` `k` | select a job |
+| `i` | type into the job (answer `[Y/n]`, a password, …); Enter sends, Esc cancels |
 | `p` | pause or resume |
 | `x` `x` | stop (press twice) |
 | `q` | quit |
@@ -142,6 +145,6 @@ Set `"refreshInterval": 10` on `statusLine` in `settings.json` so it keeps movin
 ### Good to know
 
 - Jobs end when you log out. Run `loginctl enable-linger` if you want them to survive.
-- Nobody can type into a job's pty. Use non-interactive flags (`-y`, `--yes`, `DEBIAN_FRONTEND=noninteractive`).
+- Input reaches a job through a FIFO (`~/.local/state/job/<id>/in`) that is forwarded into its pty. Non-interactive flags (`-y`, `--yes`) are still the easier path.
 - Stopping Claude's background task only stops following the output. The job keeps running; use `job stop` to end it.
 - Leave a window without spawning one: `JOB_NO_WINDOW=1`. Change the stall threshold: `JOB_STALL=600` (seconds).
