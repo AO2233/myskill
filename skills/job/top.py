@@ -1,8 +1,8 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["textual>=8,<9", "pyte>=0.8"]
+# dependencies = ["textual>=8,<9"]
 # ///
-"""job top: live view of every job. Terminal background, one accent color, state carried by glyph + color."""
+"""job top: live view of every job. The lower panel mirrors the selected job's tmux window; Enter opens it."""
 import importlib.util
 import os
 import re
@@ -10,13 +10,10 @@ import shutil
 import subprocess
 import time
 
-import pyte
-from rich.style import Style
 
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
-from textual.widget import Widget
 from textual.widgets import DataTable, Static
 
 spec = importlib.util.spec_from_file_location("job", os.path.join(os.path.dirname(os.path.realpath(__file__)), "job.py"))
@@ -77,115 +74,7 @@ class Host:
                 "nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits").strip().splitlines()]
         mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
         out["mem"] = f"{(mem['MemTotal'] - mem['MemAvailable']) / 1024**2:.0f}/{mem['MemTotal'] / 1024**2:.0f}G"
-        out["yield"] = os.path.exists(os.path.join(job.ARIA, "yield.json"))
         return out
-
-
-KEYS = {"enter": "\r", "tab": "\t", "shift+tab": "\x1b[Z", "backspace": "\x7f", "up": "\x1b[A", "down": "\x1b[B",
-        "right": "\x1b[C", "left": "\x1b[D", "home": "\x1b[H", "end": "\x1b[F", "insert": "\x1b[2~",
-        "delete": "\x1b[3~", "pageup": "\x1b[5~", "pagedown": "\x1b[6~"}
-
-
-def vt_color(c):
-    """pyte color -> Rich color: 'default', ANSI names ('brown' is yellow), 'bright…' or 'rrggbb'."""
-    if c == "default":
-        return None
-    if len(c) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in c):
-        return "#" + c
-    base = c.removeprefix("bright").replace("brown", "yellow")
-    return ("bright_" if c.startswith("bright") else "") + base
-
-
-class Term(Widget, can_focus=True):
-    """A job's real terminal: its pty output run through a VT emulator. While focused, keys go straight to the job."""
-    DEFAULT_CSS = "Term { height: 1fr; background: ansi_default; }"
-
-    def __init__(self, **kw):
-        super().__init__(**kw)
-        self.jid, self.live, self.pos, self.dims = None, False, 0, None
-        self.vt = pyte.Screen(80, 24)
-        self.stream = pyte.ByteStream(self.vt)
-
-    def show(self, jid, live):
-        if (jid, live) != (self.jid, self.live):
-            self.jid, self.live = jid, live
-            self.restart()
-
-    def restart(self):
-        """New screen at the widget's size, replay the recent output, and make the job's pty the same size."""
-        self.dims = (max(self.size.width, 20), max(self.size.height, 2))
-        self.vt = pyte.Screen(*self.dims)
-        self.stream = pyte.ByteStream(self.vt)
-        log = os.path.join(job.job_dir(self.jid), "out.log") if self.jid else ""
-        self.pos = max(0, os.path.getsize(log) - 262144) if os.path.exists(log) else 0
-        if self.live:
-            job.resize(self.jid, *self.dims)
-        self.poll(force=True)
-
-    def poll(self, force=False):
-        data = b""
-        if self.jid:
-            try:
-                with open(os.path.join(job.job_dir(self.jid), "out.log"), "rb") as f:
-                    f.seek(self.pos)
-                    data = f.read()
-                    self.pos = f.tell()
-            except OSError:
-                pass
-        if data:
-            self.stream.feed(data)
-        if data or force:
-            self.refresh()
-
-    def on_resize(self, _):
-        if self.jid and (max(self.size.width, 20), max(self.size.height, 2)) != self.dims:
-            self.restart()
-
-    def render(self):
-        vt, out = self.vt, Text(no_wrap=True, overflow="crop")
-        cx, cy = (vt.cursor.x, vt.cursor.y) if self.live and not vt.cursor.hidden else (-1, -1)
-        for y in range(vt.lines):
-            row, run, style = vt.buffer[y], "", None
-            for x in range(vt.columns):
-                c = row[x]
-                st = Style(color=vt_color(c.fg), bgcolor=vt_color(c.bg), bold=c.bold, italic=c.italics,
-                           underline=c.underscore, reverse=c.reverse != (x == cx and y == cy),
-                           dim=x == cx and y == cy and not self.has_focus)
-                if st != style and run:
-                    out.append(run, style)
-                    run = ""
-                run, style = run + c.data, st
-            out.append(run, style)
-            if y < vt.lines - 1:
-                out.append("\n")
-        return out
-
-    def on_key(self, ev):
-        if ev.key == "escape":                      # leave the terminal (handled by the app)
-            return
-        ev.stop()
-        ev.prevent_default()
-        data = KEYS.get(ev.key) or ev.character
-        if data and self.live:
-            self.send(data)
-
-    def on_paste(self, ev):
-        if self.live:
-            self.send(ev.text)
-
-    def send(self, data):
-        try:
-            job.send(self.jid, data)
-        except RuntimeError as e:
-            self.app.flash(str(e)[:70])
-
-    def on_focus(self):
-        self.app.show_log()
-        self.refresh()
-
-    def on_blur(self):
-        self.app.show_log()
-        self.refresh()
 
 
 class JobTop(App):
@@ -206,10 +95,9 @@ class JobTop(App):
     #bar {{ height: 1; padding: 0 1; background: ansi_default; }}
     #vitals {{ width: 1fr; }}
     #keys {{ width: auto; }}
-    #out:focus-within {{ border: round {YELLOW}; border-title-color: {YELLOW}; }}
     """
-    BINDINGS = [("q", "quit", "quit"), ("escape", "back", "back"), ("p", "pause", "pause"), ("x", "stop", "stop"),
-                ("i", "type", "type"), ("j", "down", ""), ("k", "up", "")]
+    BINDINGS = [("q", "quit", "quit"), ("p", "pause", "pause"), ("x", "stop", "stop"), ("i", "open", "open"),
+                ("j", "down", ""), ("k", "up", "")]
     COLUMNS = (("", "st", 1), ("NAME", "name", 20), ("PROGRESS", "prog", 19), ("", "detail", 22),
                ("RATE", "rate", 10), ("ETA", "eta", 6), ("AGE", "age", 6))
 
@@ -218,7 +106,6 @@ class JobTop(App):
             yield DataTable(cursor_type="row", cell_padding=1, cursor_foreground_priority="renderable")
         with Vertical(id="out"):
             yield Static(id="log")
-            yield Term(id="term")
         with Horizontal(id="bar"):
             yield Static(id="vitals")
             yield Static(id="keys")
@@ -234,8 +121,7 @@ class JobTop(App):
         self.load()
         self.set_interval(2, self.load)
         self.set_interval(0.15, self.pulse)
-        self.set_interval(1, self.show_log)
-        self.set_interval(0.1, lambda: self.query_one(Term).poll())
+        self.set_interval(0.5, self.show_log)
 
     # ---------------------------------------------------------- data
     def load(self):
@@ -323,30 +209,30 @@ class JobTop(App):
                 t.update_cell(j["id"], "st", self.glyph(j))
 
     def show_log(self):
-        out, log, term = self.query_one("#out"), self.query_one("#log", Static), self.query_one(Term)
+        out, log = self.query_one("#out"), self.query_one("#log", Static)
         j = self.selected()
-        meta = job.read_json(os.path.join(job.job_dir(j["id"]), "meta.json")) or {} if j else {}
-        if not j or meta.get("aria2"):
-            log.display, term.display = True, False
-            term.show(None, False)
-            if not j:
-                out.border_title = out.border_subtitle = ""
-                log.update(Text("\n  no jobs   ·   job run -- CMD   ·   job get URL", style=MUTED))
-                return
+        if not j:
+            out.border_title = out.border_subtitle = ""
+            log.update(Text("\n  no jobs   ·   job run -- CMD   ·   job get URL", style=MUTED))
+            return
+        room = max(1, out.size.height - 2)
+        meta = job.read_json(os.path.join(job.job_dir(j["id"]), "meta.json")) or {}
+        screen = None if meta.get("aria2") else job.capture(j["id"])
+        if meta.get("aria2"):
             lines = [f"→ {meta.get('target', '')}", f"  {j['cmd'][4:]}"] + ([j["error"]] if j["error"] else [])
-            log.update(Text("\n".join(lines), style=RED if j["state"] == "failed" else ""))
-        else:
-            log.display, term.display = False, True
-            term.show(j["id"], j["state"] in ("running", "paused") and
-                      os.path.exists(os.path.join(job.job_dir(j["id"]), "in")))
+            text = Text("\n".join(lines), style=RED if j["state"] == "failed" else "")
+        elif screen is not None:                             # the live screen, colors included
+            rows = screen.rstrip("\n").split("\n")
+            while rows and not job.ANSI.sub("", rows[-1]).strip():
+                rows.pop()
+            text = Text.from_ansi("\n".join(rows[-room:]), no_wrap=True, overflow="crop")
+        else:                                                # window closed: fall back to the log
+            rows = [l for l in job.clean_lines(job.tail_bytes(os.path.join(job.job_dir(j["id"]), "out.log"), 32768)) if l.strip()]
+            text = Text("\n".join(rows[-room:]), no_wrap=True, overflow="crop")
+        log.update(text)
+        out.border_title = j["name"]
         where = f"{j['cmd'][:70]}  ·  {j['cwd'].replace(os.path.expanduser('~'), '~')}"
-        if term.has_focus:
-            out.border_title = f"{j['name']}  ·  typing into the job"
-            out.border_subtitle = where
-        else:
-            out.border_title = j["name"]
-            out.border_subtitle = ("enter  type into it   ·   " if term.live else "") + where
-        self.show_keys()
+        out.border_subtitle = ("enter  open terminal   ·   " if screen is not None else "") + where
 
     def show_vitals(self, v):
         t = Text()
@@ -364,8 +250,6 @@ class JobTop(App):
         if v.get("gpu"):
             item("gpu", " · ".join(f"{u}%" for u in v["gpu"]))
         item("mem", v["mem"])
-        if v.get("yield"):
-            t.append("   downloads yielding to install", style=YELLOW)
         self.query_one("#vitals", Static).update(t)
 
     def flash(self, warn):
@@ -374,10 +258,7 @@ class JobTop(App):
 
     def show_keys(self, warn=None):
         t = Text()
-        if not warn and self.query_one(Term).has_focus:
-            t.append("esc", style="bold")
-            t.append(" back to the list", style=MUTED)
-        elif warn:
+        if warn:
             t.append(warn, style=f"bold {RED}")
         else:
             wide = self.size.width >= 100
@@ -390,20 +271,18 @@ class JobTop(App):
     def action_down(self):
         self.query_one(DataTable).action_cursor_down()
 
-    def action_type(self):
-        """Go into the selected job's terminal."""
-        term = self.query_one(Term)
-        if term.display and term.live:
-            term.focus()
-        else:
-            self.flash("this job takes no input")
+    def action_open(self):
+        """Full screen into the selected job's real terminal (tmux); ctrl-b d comes back here."""
+        j = self.selected()
+        if not j or job.capture(j["id"]) is None:
+            self.flash("this job has no terminal")
+            return
+        with self.suspend():
+            job.open_terminal(j["id"])
+        self.load()
 
     def on_data_table_row_selected(self, _):
-        self.action_type()
-
-    def action_back(self):
-        if self.query_one(Term).has_focus:
-            self.query_one(DataTable).focus()
+        self.action_open()
 
     def action_up(self):
         self.query_one(DataTable).action_cursor_up()

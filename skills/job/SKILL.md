@@ -5,7 +5,7 @@ description: Long-running work (downloads, installs, builds, training, servers, 
 
 # job
 
-`~/.claude/skills/job/job.py` (stdlib only), linked as `~/.local/bin/job`. `job top` is `top.py` (Textual, run via `uv run --script`).
+`~/.claude/skills/job/job.py` (stdlib only), linked as `~/.local/bin/job`. Each job is a window of one tmux server (`tmux -L job`, unit `jobd-tmux`) running the command in systemd scope `job-<id>.scope`. `job top` is `top.py` (Textual, run via `uv run --script`).
 
 ## Automatic
 
@@ -23,18 +23,19 @@ job log <id|name> [-n 40] [-f]      # cleaned output: no colors, \r redraws coll
 job wait <id> [--timeout 600]       # 0 done · exit code failed · 2 stalled · 124 timeout
 job stop|pause|resume <id>
 job send <id> y                     # type "y" + Enter into the job's terminal; --raw '\x03' = Ctrl-C
-job top                             # ↑↓/jk select · enter = into the job's terminal (esc back) · p pause · x x stop · q quit
+job attach <id>                     # the job's real terminal (tmux); ctrl-b d to leave
+job top                             # ↑↓/jk select · enter = open the job's terminal (ctrl-b d back) · p pause · x x stop · q quit
 ```
 
 Wrap a long foreground command in `job run -n NAME --` to have it tracked.
 
 ## Downloads: `job get`
 
-All `job get` downloads share one aria2 daemon (unit `jobd-aria2`, RPC on localhost:6888, secret in `~/.local/state/job/.aria2/`). It gives exact bytes, speed and ETA, resumes after interruption, dedupes (an existing target or an already-queued file is not fetched twice), and exits after 10 minutes idle. While a package install (`uv pip/sync/add`, `pip install`, `npm i`, `apt install`) runs, downloads are capped to 30% of their speed so the install isn't starved; the cap lifts when it ends. Prefer it over raw `aria2c`/`wget`/`curl -o` for anything large; the hook reminds you.
+All `job get` downloads share one aria2 daemon (unit `jobd-aria2`, RPC on localhost:6888, secret in `~/.local/state/job/.aria2/`). It gives exact bytes, speed and ETA, resumes after interruption, dedupes (an existing target or an already-queued file is not fetched twice), and exits after 10 minutes idle. Prefer it over raw `aria2c`/`wget`/`curl -o` for anything large; the hook reminds you.
 
 ## Good to know
 
-- Commands run under a pty so tools draw real progress bars; raw bytes go to `out.log`. Progress comes from aria2 control files or RPC (exact), else `%`, `a/b` sizes and `step/epoch N/M` in the output. ETA is the tool's own, else estimated from the progress rate.
+- Commands run in a real terminal (tmux) so tools draw real progress bars; `pipe-pane` copies raw bytes to `out.log`. Progress comes from aria2 control files or RPC (exact), else `%`, `a/b` sizes and `step/epoch N/M` in the output. ETA is the tool's own, else estimated from the progress rate.
 - **Needs input** (`?`): the last output line looks like a question (`[Y/n]`, `(yes/no)`, `password:`, ends in `?`) and nothing moved for 5 s. The live status shows the question (`asks: …`). Prefer non-interactive flags up front; otherwise ask the user and answer with `job send <id> TEXT`. Never send a password yourself: the user selects the job in `job top`, presses Enter and types into its terminal.
 - Stalled (`!`) = no output, CPU, disk writes or network for 3 minutes. Servers (`serve` kind) are never stalled.
 - Stopping the harness's background task only stops following; the job keeps running. Use `job stop`.

@@ -4,7 +4,7 @@ Claude Code skills I use.
 
 | Skill | What it does |
 |---|---|
-| [`job`](skills/job) | Long-running commands as tracked systemd units: live progress for you and for Claude, notifications, a shared download queue |
+| [`job`](skills/job) | Long-running commands in tmux + systemd: live progress for you and for Claude, a real terminal you can step into, notifications, a shared download queue |
 
 ## Install
 
@@ -31,7 +31,7 @@ Claude often starts work that takes minutes or hours: model downloads, `uv sync`
 - they die with the session;
 - Claude loses track of them after context compaction.
 
-`job` runs each one as a **systemd user unit** and shows it everywhere:
+`job` is a thin layer over tools that already do the hard parts — **systemd** (lifetime, pause, resources), **tmux** (real terminals you can step into), **aria2** (downloads) — plus the part nothing else does: understanding progress and talking to Claude. Every job shows up everywhere:
 
 ```
 ╭─ jobs ──────────────────────────────────────────────────────────────────────────────────╮
@@ -47,8 +47,8 @@ Claude often starts work that takes minutes or hours: model downloads, `uv sync`
 ╰──────────────────────────────────────────────────── 5 running · 1 paused · 1 failed ─╯
 ╭─ train-lora ─────────────────────────────────────────────────────────────────────────────╮
 │ Epoch 2/3:  32%|██████      | 192/600 [03:12<06:48, 2.0it/s, loss=0.342]                │
-╰───────────────────────────────── python3 -c … · ~/Project/lora ─────────────────────────╯
- ↓ 8.8 MB/s   cpu 3%   gpu 3% · 0%   mem 6/31G                  ↑↓ select  p pause  x stop  q quit
+╰──────────────────── enter  open terminal  ·  python3 train.py · ~/Project/lora ─────────╯
+ ↓ 8.8 MB/s   cpu 3%   gpu 3% · 0%   mem 6/31G      ↑↓ select  enter terminal  p pause  x stop  q quit
 ```
 
 ### What happens automatically
@@ -75,6 +75,7 @@ job log ID [-n 40] [-f]          # cleaned output (no colors, \r redraws collaps
 job wait ID [--timeout S]        # exit 0 done · job's code failed · 2 stalled · 124 timeout
 job pause|resume|stop ID         # ID can be a unique prefix or the job name
 job send ID [TEXT]               # type TEXT + Enter into the job's terminal; --raw: no Enter, '\x03' = Ctrl-C
+job attach ID                    # open the job's terminal (tmux); ctrl-b d to leave
 ```
 
 In `job top`:
@@ -82,7 +83,7 @@ In `job top`:
 | Key | Action |
 |---|---|
 | `↑` `↓` / `j` `k` | select a job |
-| `Enter` | go into the job's terminal: the panel below is a real terminal (cursor, colors, progress bars); every key goes to the job, so you can answer `[Y/n]`, type a password, press Ctrl-C. `Esc` returns to the list |
+| `Enter` | open the job's real terminal full screen (it's a tmux window): answer `[Y/n]`, type a password, press Ctrl-C, scroll back. `Ctrl-b d` comes back to the list |
 | `p` | pause or resume |
 | `x` `x` | stop (press twice) |
 | `q` | quit |
@@ -103,7 +104,6 @@ Every `job get` goes through one shared aria2 daemon (`jobd-aria2`, RPC on local
 - **Exact progress.** Bytes, speed and ETA come straight from aria2, not guessed from the output.
 - **Resume.** An interrupted download picks up where it stopped.
 - **No duplicates.** If the file already exists, or is already queued, it is not fetched again.
-- **Yields to installs.** While `uv pip`/`uv sync`/`pip install`/`npm i`/`apt install` runs, downloads drop to 30% of their speed so the install isn't starved; full speed returns when it ends.
 - **Gets out of the way.** The daemon exits after 10 minutes with nothing queued.
 
 When Claude reaches for `aria2c`/`wget`/`curl -o` directly, the hook reminds it to use `job get`.
@@ -123,13 +123,13 @@ Set `"refreshInterval": 10` on `statusLine` in `settings.json` so it keeps movin
 
 ### How it works
 
-- **Running.** `job run` starts `systemd-run --user --unit=job-<id>`. Inside the unit the command runs under a pty, so tools draw their real progress bars. Raw output goes to `~/.local/state/job/<id>/out.log`.
+- **Running.** One tmux server (socket `job`) runs as the systemd user unit `jobd-tmux`, so no terminal window owns it. `job run` opens a tmux window per job; in it the command runs in its own systemd scope, `job-<id>.scope`. Tools see a real terminal and draw real progress bars. tmux `pipe-pane` copies the output to `~/.local/state/job/<id>/out.log`.
 - **Progress** comes from, in order:
   1. aria2 (RPC or control files);
   2. `%`, `a / b MB` and `[N/M]` / `step N/M` in the output;
   3. the rate of change, for the ETA.
-- **Terminal.** Each job's pty is kept open for its whole life, so you can step into it from `job top` at any time.
-- **Pause and resume** use the systemd freezer. Stop forwards SIGTERM to the whole process group.
+- **Terminal.** `job top` mirrors the selected window with `tmux capture-pane`; Enter attaches to it. Ended jobs keep their window for a day, so the final screen stays readable.
+- **Pause and resume** use the systemd freezer on the job's scope. Stop ends the scope.
 - **State** lives in `~/.local/state/job/`. Ended jobs are listed for a day and deleted after 7.
 - **Code.**
   - `job.py` is stdlib only.
@@ -137,7 +137,7 @@ Set `"refreshInterval": 10` on `statusLine` in `settings.json` so it keeps movin
 
 ### Requirements
 
-- Linux with a systemd user session, and Python ≥ 3.11
+- Linux with a systemd user session, Python ≥ 3.11 and tmux ≥ 3.2
 - [`uv`](https://docs.astral.sh/uv/), for `job top`
 - `aria2c`, for `job get`
 - `gnome-terminal`, to open the window automatically. Otherwise run `job top` yourself.
@@ -146,6 +146,6 @@ Set `"refreshInterval": 10` on `statusLine` in `settings.json` so it keeps movin
 ### Good to know
 
 - Jobs end when you log out. Run `loginctl enable-linger` if you want them to survive.
-- The panel in `job top` runs the job's output through a VT emulator ([pyte](https://github.com/selectel/pyte)) and resizes the job's pty to fit; keys reach the job through a FIFO (`~/.local/state/job/<id>/in`) forwarded into its pty. Non-interactive flags (`-y`, `--yes`) are still the easier path.
+- Already a tmux user? Jobs live on their own socket: `tmux -L job attach` shows them all. Non-interactive flags (`-y`, `--yes`) are still the easier path than answering prompts.
 - Stopping Claude's background task only stops following the output. The job keeps running; use `job stop` to end it.
 - Leave a window without spawning one: `JOB_NO_WINDOW=1`. Change the stall threshold: `JOB_STALL=600` (seconds).

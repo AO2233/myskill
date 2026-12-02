@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """job: long work as systemd user units, visible everywhere.
 
-  job run [-n NAME] [-d] -- CMD...      run CMD as unit job-<id> under a pty and follow it (-d: return at once)
+  job run [-n NAME] [-d] -- CMD...      run CMD in its own tmux window + systemd scope; follow it (-d: return at once)
   job get URL... [-d DIR] [-o FILE]     download through the shared aria2 queue and follow it (--detach: return)
   job ls [--json]                       running jobs and those that ended in the last day
-  job top                               live view (Textual): ↑↓ select · p pause/resume · x x stop · q quit
+  job top                               live view: ↑↓ select · enter open terminal · p pause/resume · x x stop · q quit
+  job attach ID                         open the job's terminal (tmux; ctrl-b d to leave)
   job log ID [-n N] [-f]                cleaned output (colors stripped, \\r redraws collapsed)
   job wait ID [--timeout S]             0 done · exit code failed · 2 stalled · 124 timeout
   job stop|pause|resume ID
@@ -12,24 +13,21 @@
   job hook pre|session|prompt           Claude Code hooks (hook JSON on stdin)
 
 Jobs outlive the shell, the Claude session and its context; they end on logout (no linger).
+Each job is a window of one tmux server (socket `job`, unit jobd-tmux) running the command in scope job-<id>.
 State: ~/.local/state/job/<id>/ (meta.json, out.log, exit.json, probe.json), aria2 daemon in ~/.local/state/job/.aria2/.
 """
 import argparse
-import fcntl
 import glob
 import json
 import os
-import pty
 import re
 import secrets
-import select
 import shlex
 import shutil
 import signal
 import struct
 import subprocess
 import sys
-import termios
 import time
 import urllib.request
 
@@ -39,6 +37,23 @@ STATE = os.path.expanduser("~/.local/state/job")
 ARIA = os.path.join(STATE, ".aria2")
 ARIA_UNIT = "jobd-aria2"
 ARIA_PORT = 6888
+TMUX = ["tmux", "-L", "job"]
+TMUX_UNIT = "jobd-tmux"
+TMUX_CONF = """set -g exit-empty off
+set -g remain-on-exit on
+set -g history-limit 50000
+set -g default-size 160x50
+set -g window-size latest
+set -g automatic-rename off
+set -g allow-rename off
+set -g mouse on
+set -g status-style bg=default,fg=colour245
+set -g status-left "#[fg=colour183,bold] #W #[default]"
+set -g status-left-length 40
+set -g window-status-format ""
+set -g window-status-current-format ""
+set -g status-right "ctrl-b d  back "
+"""
 STALL = int(os.environ.get("JOB_STALL", 180))   # seconds with no output, CPU, disk or network activity
 RECENT = 86400                                  # ended jobs stay listed this long
 PRUNE = 7 * 86400                               # and are deleted after this
@@ -182,7 +197,7 @@ def unit_table():
                     "Id,ActiveState,FreezerState,ControlGroup,CPUUsageNSec") + "\n").splitlines():
         if not line.strip():
             if cur.get("Id"):
-                out[cur["Id"].removesuffix(".service")] = cur
+                out[cur["Id"]] = cur
             cur = {}
         elif "=" in line:
             k, v = line.split("=", 1)
@@ -220,17 +235,6 @@ def proc_io(pids):
             pass
     return total
 
-
-def installers_running():
-    for pid in os.listdir("/proc"):
-        if pid.isdigit():
-            try:
-                cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
-            except OSError:
-                continue
-            if INSTALLER.search(cmd) and not cmd.lstrip().startswith(("/bin/sh -c", "/usr/bin/zsh -c", "bash -c", "zsh -c", "sh -c")):
-                return True
-    return False
 
 
 def notify(title, body=""):
@@ -320,7 +324,7 @@ def aria2_table():
 
 
 def cmd_aria2d(a):
-    """The download queue unit: aria2c in RPC mode plus the arbiter that ends jobs and yields bandwidth to installs."""
+    """The download queue unit: aria2c in RPC mode, plus a loop that records finished downloads."""
     os.makedirs(ARIA, exist_ok=True)
     session = os.path.join(ARIA, "session")
     open(session, "a").close()
@@ -342,7 +346,7 @@ def cmd_aria2d(a):
         sys.exit(0)
     signal.signal(signal.SIGTERM, quit_)
     signal.signal(signal.SIGINT, quit_)
-    yielding, before, idle_since = False, 0.0, time.time()
+    idle_since = time.time()
     while proc.poll() is None:
         time.sleep(3)
         try:
@@ -352,24 +356,8 @@ def cmd_aria2d(a):
                 idle_since = time.time()
             elif time.time() - idle_since > 600:           # nothing queued for 10 min: get out of the way
                 quit_()
-            speed = sum(int(i["downloadSpeed"]) for i in table.values() if i["status"] == "active")
-            # installs are short and block work; downloads are long: while an installer runs, cap downloads
-            if installers_running():
-                if not yielding:
-                    before = speed
-                    cap = max(1024**2, int(before * 0.3))
-                    rpc("changeGlobalOption", {"max-overall-download-limit": str(cap)})
-                    yielding = True
-                    write_json(os.path.join(ARIA, "yield.json"), {"since": time.time(), "cap": cap})
-            elif yielding:
-                rpc("changeGlobalOption", {"max-overall-download-limit": "0"})
-                yielding = False
-                try:
-                    os.remove(os.path.join(ARIA, "yield.json"))
-                except OSError:
-                    pass
         except Exception as e:
-            print(f"arbiter: {e}", file=sys.stderr, flush=True)
+            print(f"queue: {e}", file=sys.stderr, flush=True)
     sys.exit(proc.returncode or 0)
 
 
@@ -521,11 +509,12 @@ def snapshot(now=None):
         meta = read_json(os.path.join(job_dir(jid), "meta.json"))
         if meta:
             metas[jid] = meta
-    units = unit_table() if any(not m.get("aria2") for m in metas.values()) else {}
+    pty_jobs = any(not m.get("aria2") for m in metas.values())
+    units = unit_table() if pty_jobs else {}
+    wins = windows() if pty_jobs else {}
     aria = aria2_table() if any(m.get("aria2") for m in metas.values()) else {}
     if aria:
         finish_aria2_jobs(aria)
-    yielding = os.path.exists(os.path.join(ARIA, "yield.json"))
     rx = None
     jobs = []
     for jid, meta in metas.items():
@@ -558,8 +547,6 @@ def snapshot(now=None):
                     job["eta"] = (total - done) / speed if speed > 1024 and job["state"] == "running" else None
                 job["rx_rate"] = speed
                 job["error"] = job["error"] or st.get("errorMessage", "")
-                if yielding and job["state"] == "running":
-                    job["note"] = "yielding to install"
             job["last"] = job["error"]
             if job["state"] == "running":
                 _activity(d, now, {"done": int(st["completedLength"]) if st else 0}, job)
@@ -568,8 +555,8 @@ def snapshot(now=None):
             if not ex:
                 if u and u.get("ActiveState") in ("active", "activating", "deactivating"):
                     job["state"] = "paused" if u.get("FreezerState", "running") != "running" else "running"
-                else:
-                    job["state"] = "lost"
+                else:                                            # scope not up yet / just ended: trust the pane
+                    job["state"] = "running" if wins.get(jid) == "alive" else "lost"
             log = os.path.join(d, "out.log")
             lines = clean_lines(tail_bytes(log))
             nonempty = [l for l in lines if l.strip()]
@@ -630,7 +617,7 @@ def new_job(jid, name, display, cwd, session=None, **extra):
     d = job_dir(jid)
     os.makedirs(d, exist_ok=True)
     meta = {"id": jid, "name": name, "display": display, "cwd": cwd, "kind": kind_of(display), "session": session,
-            "started": time.time(), "unit": f"job-{jid}", **extra}
+            "started": time.time(), "unit": f"job-{jid}.scope", **extra}
     write_json(os.path.join(d, "meta.json"), meta)
     return meta
 
@@ -643,19 +630,26 @@ def cmd_run(a):
     name = a.name or auto_name(display)
     jid = a.id or new_id(name, auto_name(display))
     prune()
-    meta = new_job(jid, name, display, os.getcwd(), a.session, cmd=cmd)
+    ensure_tmux()
+    new_job(jid, name, display, os.getcwd(), a.session, cmd=cmd)
     fd = os.open(os.path.join(job_dir(jid), "env.json"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(dict(os.environ), f)
-    r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--same-dir", "--slice=jobs.slice",
-                        f"--unit={meta['unit']}", f"--description={name}", sys.executable, "-I", SELF, "_exec", jid],
-                       capture_output=True, text=True)
+    r = subprocess.run(TMUX + ["new-window", "-d", "-t", "jobs:", "-n", jid, "-c", os.getcwd(),
+                               sys.executable, "-I", SELF, "_exec", jid], capture_output=True, text=True)
     if r.returncode:
-        sys.exit(f"job: systemd-run failed: {r.stderr.strip()}")
+        sys.exit(f"job: tmux new-window failed: {r.stderr.strip()}")
     if not a.no_window:
         ensure_window()
     print(f"job {jid} started: {name}", file=sys.stderr, flush=True)
-    return 0 if a.detach else attach(jid)
+    if a.detach:
+        return 0
+    if sys.stdin.isatty() and sys.stdout.isatty():           # a person at a terminal: give them the real thing
+        open_terminal(jid)
+        j = next((x for x in snapshot() if x["id"] == jid), None)
+        print(one_line(j) if j else jid)
+        return 0
+    return attach(jid)
 
 
 def cmd_get(a):
@@ -712,7 +706,7 @@ def follow_get(jid):
 
 
 def cmd_exec(a):
-    """Inside the unit: the command under a pty, so tools draw their real progress; raw output to out.log."""
+    """Inside the job's tmux pane: log the pane, run the command in its own systemd scope, record how it ended."""
     d = job_dir(a.id)
     meta = read_json(os.path.join(d, "meta.json"))
     env_path = os.path.join(d, "env.json")
@@ -721,73 +715,29 @@ def cmd_exec(a):
         os.remove(env_path)
     except OSError:
         pass
-    os.chdir(meta["cwd"])
-    pid, master = pty.fork()
-    if pid == 0:
-        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
-        env.setdefault("TERM", "xterm-256color")
-        try:
-            os.execvpe(meta["cmd"][0], meta["cmd"], env)
-        except OSError as e:
-            print(f"job: cannot run {meta['cmd'][0]}: {e}")
-            os._exit(127)
-    stopped = []
-
-    def forward(sig, _frame):
-        stopped.append(sig)
-        try:
-            os.killpg(pid, sig)
-        except OSError:
-            pass
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, forward)
-    fifo = os.path.join(d, "in")                    # `job send` / job top write here; it goes to the pty as typed input
+    for k in ("TERM", "TMUX", "TMUX_PANE"):                 # the pane's terminal, not the caller's
+        if k in os.environ:
+            env[k] = os.environ[k]
+    for k in ("COLUMNS", "LINES"):
+        env.pop(k, None)
+    log = os.path.join(d, "out.log")
+    if os.environ.get("TMUX_PANE"):
+        subprocess.run(TMUX + ["pipe-pane", "-o", "-t", os.environ["TMUX_PANE"], f"cat >> {shlex.quote(log)}"])
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):  # a handler, not SIG_IGN: the child gets defaults
+        signal.signal(sig, lambda *_: None)
     try:
-        os.mkfifo(fifo, 0o600)
-    except FileExistsError:
-        pass
-    inp = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)  # RDWR: never sees EOF when a writer leaves
-    winsize, seen = os.path.join(d, "winsize.json"), 0
-    with open(os.path.join(d, "out.log"), "ab", buffering=0) as log:
-        while True:
-            try:
-                ready, _, _ = select.select([master, inp], [], [], 0.5)
-            except InterruptedError:
-                continue
-            try:                                    # job top resized its view of this job: resize the pty to match
-                m = os.stat(winsize).st_mtime
-                if m != seen:
-                    seen, ws = m, read_json(winsize, {})
-                    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", ws["rows"], ws["cols"], 0, 0))
-            except (OSError, KeyError, TypeError):
-                pass
-            if inp in ready:
-                try:
-                    os.write(master, os.read(inp, 4096))
-                except OSError:
-                    pass
-            if master not in ready:
-                continue
-            try:
-                chunk = os.read(master, 65536)
-            except InterruptedError:
-                continue
-            except OSError:
-                break
-            if not chunk:
-                break
-            log.write(chunk)
-    os.close(inp)
-    try:
-        os.remove(fifo)
-    except OSError:
-        pass
-    _, status = os.waitpid(pid, 0)
-    code = os.waitstatus_to_exitcode(status)
+        code = subprocess.call(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=jobs.slice",
+                                f"--unit={meta['unit']}", f"--description={meta['name']}", "--", *meta["cmd"]],
+                               env=env, cwd=meta["cwd"])
+    except OSError as e:
+        print(f"job: cannot run: {e}")
+        code = 127
     code = code if code >= 0 else 128 - code
+    stopped = os.path.exists(os.path.join(d, "stopping"))
     ended = time.time()
-    write_json(os.path.join(d, "exit.json"), {"code": code, "ended": ended, "stopped": bool(stopped)})
-    lines = [l for l in clean_lines(tail_bytes(os.path.join(d, "out.log"))) if l.strip()]
+    write_json(os.path.join(d, "exit.json"), {"code": code, "ended": ended, "stopped": stopped})
+    time.sleep(0.3)                                       # let pipe-pane flush before reading the tail
+    lines = [l for l in clean_lines(tail_bytes(log)) if l.strip()]
     took = dur(ended - meta["started"])
     if not stopped and code == 0:
         notify(f"✓ {meta['name']} done", f"took {took}")
@@ -795,6 +745,7 @@ def cmd_exec(a):
         err = next((l for l in reversed(lines) if re.search(r"error|fail|exception|traceback|killed|denied|not found", l, re.I)),
                    lines[-1] if lines else "")
         notify(f"✗ {meta['name']} failed (exit {code})", f"{err.strip()}\ntook {took}")
+    print(f"\n[job] {'stopped' if stopped else 'exit ' + str(code)} after {took}")
     sys.exit(code)
 
 
@@ -840,15 +791,13 @@ def attach(jid):
                     print(line)
             sys.stdout.flush()
         if ex:
-            started = read_json(os.path.join(d, "meta.json"))["started"]
-            print(f"\n[job {jid}] exit {ex['code']} after {dur(ex['ended'] - started)}")
             return ex["code"]
         if time.time() - last_check > 5:
             last_check = time.time()
-            if sh("systemctl", "--user", "is-active", f"job-{jid}").strip() not in ("active", "activating", "deactivating"):
+            if windows().get(jid) != "alive":
                 time.sleep(1)
                 if not os.path.exists(os.path.join(d, "exit.json")):
-                    print(f"[job {jid}] unit gone without an exit record")
+                    print(f"[job {jid}] its terminal is gone without an exit record")
                     return 1
         time.sleep(0.5)
 
@@ -917,8 +866,9 @@ def control(jid, verb):
         except Exception as e:
             print(f"job: {e}", file=sys.stderr)
             return 1
-    unit = f"job-{jid}"
+    unit = meta["unit"]
     if verb == "stop":
+        open(os.path.join(d, "stopping"), "w").close()
         sh("systemctl", "--user", "thaw", unit)                 # a frozen unit can't be stopped
         return subprocess.run(["systemctl", "--user", "stop", unit]).returncode
     return subprocess.run(["systemctl", "--user", "freeze" if verb == "pause" else "thaw", unit]).returncode
@@ -926,23 +876,10 @@ def control(jid, verb):
 
 def send(jid, data):
     """Type `data` into a running job's terminal."""
-    path = os.path.join(job_dir(jid), "in")
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
-    except OSError:
-        raise RuntimeError("no input channel (job ended, is a download, or started before `job send` existed)")
-    try:
-        os.write(fd, data.encode())
-    finally:
-        os.close(fd)
+    if windows().get(jid) != "alive":
+        raise RuntimeError("the job's terminal is not running")
+    subprocess.run(TMUX + ["send-keys", "-t", f"jobs:={jid}", "-l", data], check=True, capture_output=True)
 
-
-def resize(jid, cols, rows):
-    """Ask a running job's pty to take this size (the job gets SIGWINCH)."""
-    try:
-        write_json(os.path.join(job_dir(jid), "winsize.json"), {"cols": cols, "rows": rows})
-    except OSError:
-        pass
 
 
 def cmd_send(a):
@@ -959,8 +896,53 @@ def prune():
     now = time.time()
     for jid in all_ids():
         ex = read_json(os.path.join(job_dir(jid), "exit.json"))
+        if ex and now - ex["ended"] > RECENT:
+            subprocess.run(TMUX + ["kill-window", "-t", f"jobs:={jid}"], capture_output=True)
         if ex and now - ex["ended"] > PRUNE:
             shutil.rmtree(job_dir(jid), ignore_errors=True)
+
+
+def ensure_tmux():
+    """The one tmux server all jobs live in, run as a systemd user unit so no terminal owns it."""
+    if subprocess.run(TMUX + ["has-session", "-t", "jobs"], capture_output=True).returncode == 0:
+        return
+    conf = os.path.join(STATE, ".tmux.conf")
+    with open(conf, "w") as f:
+        f.write(TMUX_CONF)
+    sock = os.path.join(os.environ.get("TMUX_TMPDIR", "/tmp"), f"tmux-{os.getuid()}", "job")
+    if subprocess.run(TMUX + ["list-sessions"], capture_output=True).returncode and \
+            subprocess.run(["systemctl", "--user", "is-active", TMUX_UNIT], capture_output=True).returncode:
+        subprocess.run(["systemctl", "--user", "reset-failed", TMUX_UNIT], capture_output=True)
+        subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--slice=jobs.slice", f"--unit={TMUX_UNIT}",
+                        "--description=job terminals (tmux)", "tmux", "-L", "job", "-f", conf, "-D"], capture_output=True)
+        for _ in range(50):
+            if os.path.exists(sock):
+                break
+            time.sleep(0.1)
+    r = subprocess.run(TMUX + ["new-session", "-d", "-s", "jobs", "-n", "home", "tail", "-f", "/dev/null"],
+                       capture_output=True, text=True)
+    if r.returncode and "duplicate" not in r.stderr:
+        sys.exit(f"job: cannot start tmux: {r.stderr.strip()}")
+
+
+def windows():
+    """{job id: 'alive' | 'dead'} for the job windows tmux has."""
+    out = subprocess.run(TMUX + ["list-windows", "-t", "jobs", "-F", "#{window_name} #{pane_dead}"],
+                         capture_output=True, text=True).stdout
+    return {n: "dead" if d == "1" else "alive" for n, _, d in (l.partition(" ") for l in out.splitlines())}
+
+
+def capture(jid):
+    """The job's screen right now, with colors; None when it has no terminal."""
+    r = subprocess.run(TMUX + ["capture-pane", "-p", "-e", "-t", f"jobs:={jid}"], capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def open_terminal(jid):
+    """Put the user in the job's real terminal until they detach (ctrl-b d)."""
+    subprocess.run(TMUX + ["select-window", "-t", f"jobs:={jid}"], capture_output=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+    return subprocess.call(TMUX + ["attach", "-t", "jobs"], env=env)
 
 
 def ensure_window():
@@ -1005,7 +987,7 @@ def hook_pre(data):
     cmd = ti.get("command") or ""
     if data.get("tool_name") != "Bash" or not cmd.strip() or SKIP.search(cmd):
         return
-    hint = " Large downloads: prefer `job get URL -d DIR` (shared aria2 queue, exact progress, yields to installs)." \
+    hint = " Large downloads: prefer `job get URL -d DIR` (shared aria2 queue, exact progress, resumes, no duplicates)." \
         if BIG_DOWNLOAD.search(cmd) else ""
     if not ti.get("run_in_background"):
         if hint:
@@ -1111,7 +1093,8 @@ def main():
     a = ap.parse_args()
     os.makedirs(STATE, exist_ok=True)
     handler = {"run": cmd_run, "get": cmd_get, "_exec": cmd_exec, "_aria2d": cmd_aria2d, "ls": cmd_ls, "top": cmd_top,
-               "log": cmd_log, "wait": cmd_wait, "attach": lambda a: attach(resolve(a.id)),
+               "log": cmd_log, "wait": cmd_wait,
+               "attach": lambda a: open_terminal(resolve(a.id)) if sys.stdout.isatty() else attach(resolve(a.id)),
                "stop": lambda a: control(resolve(a.id), "stop"), "pause": lambda a: control(resolve(a.id), "pause"),
                "resume": lambda a: control(resolve(a.id), "resume"), "hook": cmd_hook, "send": cmd_send}[a.sub]
     sys.exit(handler(a) or 0)
