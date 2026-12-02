@@ -139,7 +139,7 @@ Set `"refreshInterval": 10` on `statusLine` in `settings.json` so it keeps movin
 
 ### Requirements
 
-- Linux with a systemd user session, Python ≥ 3.11 and tmux ≥ 3.2
+- Linux with a systemd user session, Python ≥ 3.11 and tmux ≥ 3.2 (macOS / Windows: not yet, see [TODO.md](TODO.md))
 - [`uv`](https://docs.astral.sh/uv/), for `job top`
 - `aria2c`, for `job get`
 - `gnome-terminal`, to open the window automatically. Otherwise run `job top` yourself.
