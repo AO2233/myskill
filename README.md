@@ -61,7 +61,7 @@ You don't need to do anything for these.
 | `job top` window | Opens by itself the first time a job starts. One window, shared by all sessions. |
 | Claude Code status line | One colored line: `● train-lora 41% 5m56s · ✗ unit-tests failed (exit 1)`. Needs a one-line hook-up, see below. |
 | Claude's context | Every prompt gets `Live job status: …`. New and compacted sessions get the jobs still running, so Claude answers "how far along?" from facts. |
-| Questions | A job waiting at `[Y/n]`, `(yes/no)`, `password:` or a line ending in `?` shows a yellow `?` "needs input" within 5 s and sends a notification. Answer it with `i` in `job top` (hidden for passwords) or `job send ID y`. |
+| Questions | A job waiting at `[Y/n]`, `(yes/no)`, `password:` or a line ending in `?` shows a yellow `?` "needs input" within 5 s and sends a notification. Answer it by selecting it in `job top` and pressing Enter, or with `job send ID y`. |
 | Desktop notifications | Sent when a job is done, failed (with the error line), needs input, or stalled. Stalled means no output, CPU, disk or network for 3 minutes; servers are exempt. |
 
 ### Commands
@@ -82,7 +82,7 @@ In `job top`:
 | Key | Action |
 |---|---|
 | `↑` `↓` / `j` `k` | select a job |
-| `i` | type into the job (answer `[Y/n]`, a password, …); Enter sends, Esc cancels |
+| `Enter` | go into the job's terminal: the panel below is a real terminal (cursor, colors, progress bars); every key goes to the job, so you can answer `[Y/n]`, type a password, press Ctrl-C. `Esc` returns to the list |
 | `p` | pause or resume |
 | `x` `x` | stop (press twice) |
 | `q` | quit |
@@ -128,6 +128,7 @@ Set `"refreshInterval": 10` on `statusLine` in `settings.json` so it keeps movin
   1. aria2 (RPC or control files);
   2. `%`, `a / b MB` and `[N/M]` / `step N/M` in the output;
   3. the rate of change, for the ETA.
+- **Terminal.** Each job's pty is kept open for its whole life, so you can step into it from `job top` at any time.
 - **Pause and resume** use the systemd freezer. Stop forwards SIGTERM to the whole process group.
 - **State** lives in `~/.local/state/job/`. Ended jobs are listed for a day and deleted after 7.
 - **Code.**
@@ -145,6 +146,6 @@ Set `"refreshInterval": 10` on `statusLine` in `settings.json` so it keeps movin
 ### Good to know
 
 - Jobs end when you log out. Run `loginctl enable-linger` if you want them to survive.
-- Input reaches a job through a FIFO (`~/.local/state/job/<id>/in`) that is forwarded into its pty. Non-interactive flags (`-y`, `--yes`) are still the easier path.
+- The panel in `job top` runs the job's output through a VT emulator ([pyte](https://github.com/selectel/pyte)) and resizes the job's pty to fit; keys reach the job through a FIFO (`~/.local/state/job/<id>/in`) forwarded into its pty. Non-interactive flags (`-y`, `--yes`) are still the easier path.
 - Stopping Claude's background task only stops following the output. The job keeps running; use `job stop` to end it.
 - Leave a window without spawning one: `JOB_NO_WINDOW=1`. Change the stall threshold: `JOB_STALL=600` (seconds).

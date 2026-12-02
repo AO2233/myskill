@@ -23,7 +23,7 @@ job log <id|name> [-n 40] [-f]      # cleaned output: no colors, \r redraws coll
 job wait <id> [--timeout 600]       # 0 done · exit code failed · 2 stalled · 124 timeout
 job stop|pause|resume <id>
 job send <id> y                     # type "y" + Enter into the job's terminal; --raw '\x03' = Ctrl-C
-job top                             # ↑↓/jk select · i type into job · p pause/resume · x x stop · q quit
+job top                             # ↑↓/jk select · enter = into the job's terminal (esc back) · p pause · x x stop · q quit
 ```
 
 Wrap a long foreground command in `job run -n NAME --` to have it tracked.
@@ -35,7 +35,7 @@ All `job get` downloads share one aria2 daemon (unit `jobd-aria2`, RPC on localh
 ## Good to know
 
 - Commands run under a pty so tools draw real progress bars; raw bytes go to `out.log`. Progress comes from aria2 control files or RPC (exact), else `%`, `a/b` sizes and `step/epoch N/M` in the output. ETA is the tool's own, else estimated from the progress rate.
-- **Needs input** (`?`): the last output line looks like a question (`[Y/n]`, `(yes/no)`, `password:`, ends in `?`) and nothing moved for 5 s. The live status shows the question (`asks: …`). Prefer non-interactive flags up front; otherwise ask the user and answer with `job send <id> TEXT`. Never send a password yourself: the user types it in `job top` (`i`, input is hidden).
+- **Needs input** (`?`): the last output line looks like a question (`[Y/n]`, `(yes/no)`, `password:`, ends in `?`) and nothing moved for 5 s. The live status shows the question (`asks: …`). Prefer non-interactive flags up front; otherwise ask the user and answer with `job send <id> TEXT`. Never send a password yourself: the user selects the job in `job top`, presses Enter and types into its terminal.
 - Stalled (`!`) = no output, CPU, disk writes or network for 3 minutes. Servers (`serve` kind) are never stalled.
 - Stopping the harness's background task only stops following; the job keeps running. Use `job stop`.
 - No linger: jobs end when the user logs out.

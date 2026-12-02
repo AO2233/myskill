@@ -747,12 +747,20 @@ def cmd_exec(a):
     except FileExistsError:
         pass
     inp = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)  # RDWR: never sees EOF when a writer leaves
+    winsize, seen = os.path.join(d, "winsize.json"), 0
     with open(os.path.join(d, "out.log"), "ab", buffering=0) as log:
         while True:
             try:
-                ready, _, _ = select.select([master, inp], [], [])
+                ready, _, _ = select.select([master, inp], [], [], 0.5)
             except InterruptedError:
                 continue
+            try:                                    # job top resized its view of this job: resize the pty to match
+                m = os.stat(winsize).st_mtime
+                if m != seen:
+                    seen, ws = m, read_json(winsize, {})
+                    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", ws["rows"], ws["cols"], 0, 0))
+            except (OSError, KeyError, TypeError):
+                pass
             if inp in ready:
                 try:
                     os.write(master, os.read(inp, 4096))
@@ -927,6 +935,14 @@ def send(jid, data):
         os.write(fd, data.encode())
     finally:
         os.close(fd)
+
+
+def resize(jid, cols, rows):
+    """Ask a running job's pty to take this size (the job gets SIGWINCH)."""
+    try:
+        write_json(os.path.join(job_dir(jid), "winsize.json"), {"cols": cols, "rows": rows})
+    except OSError:
+        pass
 
 
 def cmd_send(a):
