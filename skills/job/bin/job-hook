@@ -21,8 +21,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 import jobcore as core  # noqa: E402
 
 JOB = os.path.join(HERE, "job")
-SKIP = re.compile(r"^\s*(sleep|tail|watch|until|while|wait|job|agent-jobs|" + re.escape(JOB) + r"|"
-                  + re.escape(os.path.expanduser("~/.local/bin/job")) + r")\b")
+SKIP = re.compile(r"^\s*(sleep|tail|watch|until|while|wait)\b")
+# `job` as a command anywhere (`cd x && job wait y`): wrapping it would make a job that only runs job
+CALLS_JOB = re.compile(r"(^|[;&|(`{]|\$\(|\b(then|do|else)\s)\s*(\S*/)?job(\s|$)")
 LONG = re.compile(r"(^|[;&|(]\s*)(sudo\s+(-\S+\s+)*|env\s+(\w+=\S*\s+)*|time\s+|nice\s+)?("
                   r"uv (pip install|sync|add|tool install)|pip3? install|python3? -m pip install|(npm|pnpm) (i|install|ci)\b"
                   r"|apt(-get)? (install|upgrade|full-upgrade|dist-upgrade)|cargo (build|install)|make\b|cmake --build"
@@ -61,6 +62,8 @@ def hook_pre(data):
     if data.get("tool_name") != "Bash" or not cmd.strip() or SKIP.search(cmd) or os.environ.get("JOB_NO_WRAP") == "1":
         return
     bare = re.sub(r"'[^']*'|\"[^\"]*\"", "''", cmd)            # quoted text is data, not commands
+    if CALLS_JOB.search(bare):
+        return
     if not ti.get("run_in_background") and not LONG.search(bare):
         return
     desc = (ti.get("description") or "").strip()
@@ -118,7 +121,19 @@ def mine(ev, pd, here, session):
     return pd == here or (session and ev.get("session") == session[:8])
 
 
+def prune_cursors():
+    """Cursor files of sessions not seen for a week."""
+    hd, cutoff = os.path.join(core.HOME, "hooks"), time.time() - core.PRUNE
+    for n in core._listdir(hd):
+        try:
+            if os.path.getmtime(os.path.join(hd, n)) < cutoff:
+                os.remove(os.path.join(hd, n))
+        except FileNotFoundError:
+            pass
+
+
 def hook_session(data):
+    prune_cursors()
     session, here = data.get("session_id") or "", core.project_dir(data.get("cwd") or os.getcwd())
     save_cursors(session, *readers_for(session, fresh=True))
     js = [j for j in core.jobs(None) if j["state"] in core.LIVE and

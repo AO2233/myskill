@@ -11,7 +11,6 @@ import secrets
 import signal
 import time
 
-V = 2
 HOME = os.path.abspath(os.path.expanduser(os.environ.get("JOB_HOME") or "~/.job"))
 PROJECTS = os.path.join(HOME, "projects")
 RUN = os.path.join(HOME, "run")
@@ -298,8 +297,9 @@ def _listdir(d):
         return []
 
 
-def resolve(ref, cwd=None):
-    """A job dir from an id, a unique id prefix, or a name (the newest job of that name, this project first)."""
+def resolve(ref, cwd=None, local=False):
+    """A job dir from an id, a unique id prefix, or a name (the newest job of that name, this project first;
+    local: this project only)."""
     if not ref:
         raise JobError("no job given")
     dirs = all_job_dirs()
@@ -316,13 +316,53 @@ def resolve(ref, cwd=None):
         if m.get("name") == ref:
             named.append((os.path.dirname(d) == here, m.get("created", 0), d))
     if named:
-        return max(named)[2]
+        best = max(named)
+        if local and not best[0]:
+            raise JobError(f"no job '{ref}' in this project; another project has one: give its id "
+                           f"({os.path.basename(best[2])}) to act on it")
+        return best[2]
     pre = [d for i, d in by_id.items() if i.startswith(ref)]
     if len(pre) == 1:
         return pre[0]
     if len(pre) > 1:
         raise JobError(f"'{ref}' matches {len(pre)} jobs: {', '.join(sorted(os.path.basename(d) for d in pre)[:5])}")
     raise JobError(f"no job '{ref}'; `job ls` lists this project's jobs, `job ls --all` every project's")
+
+
+def last_event_t(pd, jid, actions, nbytes=262144):
+    """When `jid` last had one of `actions` in its project's events (0: not in the last `nbytes`)."""
+    try:
+        with open(events_path(pd), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - nbytes))
+            lines = f.read().split(b"\n")
+    except FileNotFoundError:
+        return 0
+    for line in reversed(lines):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("job") == jid and ev.get("action") in actions:
+            return ev.get("t", 0)
+    return 0
+
+
+def standing(j):
+    """'asks for input: …' or 'stalled: …' when jobd says so and nothing happened since it looked (new output, or
+    someone typing or resuming); else None. Events fire once, on the change: this is for whoever comes later."""
+    st = j["status"]
+    if j["state"] != "running" or not (st.get("asking") or st.get("stalled")):
+        return None
+    try:
+        out_t = os.path.getmtime(os.path.join(j["dir"], "out.log"))
+    except FileNotFoundError:
+        out_t = 0
+    if (st.get("updated") or 0) < max(out_t, last_event_t(j["project"], j["id"], ("send", "resume"))):
+        return None
+    if st.get("asking"):
+        return f"asks for input: {st['asking']}"
+    return f"stalled: no output, CPU, disk or network for {dur(time.time() - st.get('active_at', time.time()))}"
 
 
 # ------------------------------------------------------------------ output

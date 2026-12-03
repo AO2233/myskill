@@ -74,7 +74,8 @@ class Env:
         for n in os.listdir(run) if os.path.isdir(run) else []:
             if n.endswith(".lock"):
                 try:
-                    pid = int(open(os.path.join(run, n)).read().split()[0])
+                    with open(os.path.join(run, n)) as f:
+                        pid = int(f.read().split()[0])
                     os.kill(pid, signal.SIGTERM)
                     pids.append(pid)
                 except (ValueError, IndexError, ProcessLookupError, OSError):
@@ -98,11 +99,18 @@ class Env:
         out = []
         for p in os.listdir("/proc"):
             try:
-                if p.isdigit() and self.home.encode() in open(f"/proc/{p}/cmdline", "rb").read():
-                    out.append(p)
+                if p.isdigit():
+                    with open(f"/proc/{p}/cmdline", "rb") as f:
+                        if self.home.encode() in f.read():
+                            out.append(p)
             except OSError:
                 pass
         return out
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
 
 
 def wait_for(pred, timeout=10, step=0.1):
@@ -550,6 +558,116 @@ class NotifyTest(Base):
 
 @unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(["systemctl", "--user", "is-system-running"],
                      capture_output=True, text=True).stdout.strip() in ("running", "degraded"), "no user systemd")
+class FixesTest(Base):
+    """Defects found in review: each test failed before its fix."""
+
+    def test_wait_returns_on_a_job_already_asking_or_stalled(self):
+        fast = Env(JOB_STALL="2")
+        try:
+            p = fast.project()
+            fast.job("run", "ask", "read -p 'Proceed? [y/N] ' x; echo got $x", cwd=p)
+            fast.job("run", "hang", "echo hi; sleep 60", cwd=p)
+            for name, word in (("ask", "asks for input: Proceed? [y/N]"), ("hang", "stalled")):
+                d = fast.jobdir(p, name)
+                ev = '"' + ("asking" if name == "ask" else "stalled") + '"'
+                self.assertTrue(wait_for(lambda: ev in read(os.path.join(os.path.dirname(d), "events")), timeout=20))
+                t = time.time()
+                r = fast.job("wait", name, cwd=p, timeout=20)          # the event is in the past
+                self.assertEqual(r.returncode, 124, r.stdout)
+                self.assertIn(word, r.stdout.splitlines()[0])
+                self.assertLess(time.time() - t, 8)
+            self.assertEqual(fast.job("send", "ask", "y", cwd=p).returncode, 0)
+            r = fast.job("wait", "ask", cwd=p, timeout=20)           # answered: not the old asking again
+            self.assertEqual(r.returncode, 0, r.stdout)
+            fast.job("stop", "hang", "--grace", "1", cwd=p)
+            self.assertEqual(fast.errors(), "")
+        finally:
+            fast.close()
+
+    def test_run_options_after_the_name(self):
+        self.run_job("first", "echo one")
+        self.assertEqual(self.wait("first").returncode, 0)
+        r = self.w.job("run", "second", "--after", "first:ok", "--", "echo two", cwd=self.p)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("queued second", r.stdout)
+        self.assertEqual(self.wait("second").returncode, 0)
+        self.assertIn("two", self.w.job("log", "second", cwd=self.p).stdout)
+        r = self.w.job("run", "third", "-f", "--", "echo", "-f", cwd=self.p)        # -f after `--` is the command's
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("-f", self.w.job("log", "third", cwd=self.p).stdout)
+
+    def test_acting_by_name_stays_in_this_project(self):
+        other = self.w.project()
+        self.w.job("run", "train", "sleep 20", cwd=other)
+        r = self.w.job("stop", "train", cwd=self.p)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("give its id", r.stderr)
+        jid = os.path.basename(self.w.jobdir(other, "train"))
+        self.assertEqual(self.w.job("log", "train", cwd=self.p).returncode, 0)     # reading may reach it
+        self.assertEqual(self.w.job("stop", jid, "--grace", "1", cwd=self.p).returncode, 0)
+
+    def test_rerun_of_a_job_whose_directory_is_gone(self):
+        gone = self.w.project()
+        self.w.job("run", "x", "true", cwd=gone)
+        jid = os.path.basename(self.w.jobdir(gone, "x"))
+        wait_for(lambda: os.path.exists(os.path.join(self.w.jobdir(gone, "x"), "exit.json")))
+        shutil.rmtree(gone)
+        r = self.w.job("rerun", jid, cwd=self.p)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is gone", r.stderr)
+
+    def test_hook_does_not_wrap_commands_that_call_job(self):
+        for cmd in ("cd /tmp && job wait foo", "if true; then job run a b; fi", "~/.local/bin/job wait x"):
+            r = self.w.tool("job-hook", "pre", input=json.dumps(
+                {"tool_name": "Bash", "tool_input": {"command": cmd, "run_in_background": True}}))
+            self.assertEqual(r.stdout, "", cmd)
+
+    def test_reused_pid_is_not_the_recorder(self):
+        import backend
+        self.assertTrue(backend.runs(os.getpid(), "python"))
+        self.assertFalse(backend.runs(os.getpid(), "job-exec"))
+        self.assertFalse(backend.runs(1 << 30, "x"))
+
+
+class HarnessTest(unittest.TestCase):
+    """Claude Code's commands, found through /proc as job top lists them."""
+
+    def test_finds_a_command_its_progress_and_stops_it(self):
+        import backend
+        import harness
+        tmp = tempfile.mkdtemp(prefix="job-test-")
+        tasks = os.path.join(tmp, f"claude-{os.getuid()}", "-proj", "sess-1", "tasks")
+        os.makedirs(tasks)
+        out = open(os.path.join(tasks, "bt3st.output"), "wb")
+        inner = "echo step 1/4; sleep 30"
+        shell = "true && eval " + "'" + inner.replace("'", "'\"'\"'") + "'" + " && pwd -P"
+        proc = subprocess.Popen(["sh", "-c", shell], stdout=out, stderr=out, start_new_session=True)
+        try:
+            t = harness.Tasks()
+            rows = wait_for(lambda: [r for r in t.scan(now=time.time() + 10) if r["task"] == "bt3st"
+                                     and r["status"]["progress"]], timeout=5)
+            self.assertTrue(rows)
+            r = rows[0]
+            self.assertEqual((r["cmd"], r["state"], r["session"], r["pgid"]), (inner, "running", "sess-1", proc.pid))
+            self.assertAlmostEqual(r["status"]["progress"]["frac"], 0.25)
+            backend.signal_group(r["pgid"], signal.SIGTERM)
+            proc.wait(5)
+            rows = [r for r in t.scan() if r["task"] == "bt3st"]
+            self.assertEqual(rows[0]["state"], "ended")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            out.close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_command_of_and_wrapped_jobs(self):
+        import harness
+        argv = ["/usr/bin/zsh", "-c", "source snap 2>/dev/null || true && eval 'echo '\"'\"'hi'\"'\"' && ls' && pwd -P"]
+        self.assertEqual(harness.command_of(argv), "echo 'hi' && ls")
+        self.assertTrue(harness.WRAPPED.match("'/home/a/.claude/skills/job/bin/job' run -f --id x-1 x -- 'pip i'"))
+        self.assertFalse(harness.WRAPPED.match("echo job run"))
+
+
 class SystemdTest(Base):
     systemd = True
 

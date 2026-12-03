@@ -46,7 +46,7 @@ import json, os, sys
 path, mode = sys.argv[1], sys.argv[2]
 cfg = json.load(open(path)) if os.path.exists(path) else {}
 base = "python3 -I ~/.claude/skills/job/bin/job-hook "
-ours = (base, "python3 -I ~/.claude/skills/job/job.py hook ")      # the second: v1's hooks, replaced
+ours = (base, "python3 -I ~/.claude/skills/job/job.py hook ")      # the second: an older hook command, replaced
 want = {"PreToolUse": ("Bash", "pre"), "SessionStart": (None, "session"), "UserPromptSubmit": (None, "prompt")}
 hooks = cfg.setdefault("hooks", {})
 for event, (matcher, arg) in want.items():

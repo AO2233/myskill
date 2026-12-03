@@ -63,7 +63,7 @@ job log NAME [-n N]                 # output numbered like cat -n
 |---|---|
 | Claude's Bash | Every `run_in_background` command, and every foreground command known to take long (installs, builds, downloads, `git clone`, training), becomes `job run -f`. Its description becomes the job name. Claude still gets the output and exit status; a Bash timeout only stops following. `JOB_NO_WRAP=1` turns this off. |
 | Claude's context | A new or compacted session gets the jobs still running in its project. Each prompt gets one line, only when something changed: jobs that ended, ask or stalled, and what *you* did to them. |
-| `job top` | Opens by itself when a job starts and none is open. Or run `job-top`, or search **jobs** in the app launcher. |
+| `job top` | Opens by itself when a job starts and none is open. Or run `job top` (same as `job-top`), or search **jobs** in the app launcher. It also lists Claude Code's own commands that are not jobs (see below). |
 | Notifications | When a job is done, failed (with the error line), asks for input, stalls, is lost, or a watch with action `notify` fires. |
 
 ### You and Claude, both ways
@@ -100,6 +100,12 @@ job run --after train:ok eval -- uv run eval.py         # queued; :fail, :any, o
 | `e` | edit the selected job's watch |
 | `q` | quit |
 
+Rows marked **claude ◆** are Claude Code's own commands, foreground or background, that did not become jobs (short
+commands, ones moved to the background with ctrl+b, `sleep …` loops). They show once they have run 3 seconds, with the
+output and progress read from the file Claude Code writes, and stay 10 minutes after they end. They are read-only:
+`p` pauses or resumes and `x x` stops their process group, but they have no terminal to type into and their exit status
+is Claude Code's. Only jobs, which run in tmux, take input.
+
 ### Status line
 
 `job-hook statusline` prints one colored line (or nothing). In your status line script:
@@ -123,7 +129,7 @@ Small programs, one job each, sharing files rather than state in memory; each fi
 | `jobd` | works out progress, asking, stalled, evaluates watches, starts queued jobs; the only writer of `status.json` |
 | `job-notify` | desktop notifications from the events |
 | `job-hook` | the Claude Code hooks and the status line |
-| `job-top` | the live view; every action in it is a `job` command |
+| `job-top` | the live view (`job top` runs it); every action on a job in it is a `job` command. A separate program only because it needs Textual, run through `uv` |
 
 `jobd` and `job-notify` start when needed and exit after 10 minutes with nothing to do, or when their code changes (an upgrade). Files live in `~/.job/projects/<project path with / as ->/`: `events`, and per job `meta.json`, `out.log`, `run.json`, `exit.json`, `status.json`, `watch/`. Ended jobs are listed for a day and deleted after a week. Errors caught by hooks and daemons go to `~/.job/errors.log`, and `job ls`, `job top` and the status line point at it.
 
@@ -143,4 +149,3 @@ Tests: `python3 -m unittest discover -s skills/job/tests` (about 90 s; private `
 - The job's terminal has the environment of whoever started it; pagers are off (`PAGER=cat`).
 - Jobs live on their own tmux socket: `tmux -L job attach` shows them all.
 - Settings: `JOB_STALL` (seconds without any activity before "stalled", default 180), `JOB_NO_WINDOW=1`, `JOB_TERMINAL`, `JOB_HOME` (default `~/.job`).
-- Upgrading from v1: nothing carries over. `~/.local/state/job/` can be deleted.

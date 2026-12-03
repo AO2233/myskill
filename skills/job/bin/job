@@ -9,10 +9,12 @@
   job stop|pause|resume NAME
   job rerun NAME [-- CMD...]          run it again in the same directory, optionally with a new command
   job attach NAME                     open the job's terminal (ctrl-b d to leave)
+  job top                             live view: every job, plus Claude Code's own commands (read-only)
   job watch ls|add|edit|rm NAME ...   the conditions waiting on a job, visible and editable
   job help [TOPIC]                    topics: wait, watch, after, report, probe, files
 
 NAME is a job's name (the newest job of that name, this project first), its id, or a unique id prefix.
+stop, pause, resume, send, cancel, rerun and watch changes take names of this project only (ids reach any).
 """
 import argparse
 import json
@@ -57,7 +59,7 @@ job watch rm NAME WATCH
 A watch is a file, <job>/watch/WATCH.json. `job wait` makes one while it waits (action wake). Others persist until
 removed; when one fires, jobd records it (status.json, event watch-fired) and does its action. Someone editing or
 removing the watch a `job wait` uses ends that wait with status 126 and says what changed.""",
-    "after": """job run NAME --after OTHER[:ok|:fail|:any] [--after OTHER@WATCH] -- CMD
+    "after": """job run NAME --after OTHER[:ok|:fail|:any] [--after OTHER@WATCH] -- CMD   (options before NAME work too)
 
 Queues the job; jobd starts it when every dependency holds: OTHER ended with status 0 (:ok, the default), non-zero
 (:fail), either (:any), or OTHER's watch WATCH fired. A dependency that can no longer hold cancels the job.""",
@@ -92,8 +94,10 @@ def ref_for(j):
         return j["id"]
 
 
-def need(ref):
-    j = core.load(core.resolve(ref))
+def need(ref, local=False):
+    """The job `ref` names. local: a name must be of this project (an id or id prefix still reaches any project),
+    so that stop / send / pause never hit another project's job of the same name."""
+    j = core.load(core.resolve(ref, local=local))
     if j["state"] == "broken":
         raise core.JobError(f"job {j['id']} is broken: {j['error']}")
     return j
@@ -192,7 +196,7 @@ def create(name, cmd, cwd, after=(), probe=None, session=None, jid=None):
     fd = os.open(os.path.join(d, "env.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(dict(os.environ), f)
-    meta = {"v": core.V, "id": jid, "name": name, "cmd": cmd, "shell": os.environ.get("SHELL") or "/bin/sh",
+    meta = {"id": jid, "name": name, "cmd": cmd, "shell": os.environ.get("SHELL") or "/bin/sh",
             "cwd": cwd, "created": time.time(), "session": session, "after": list(after), "probe": probe,
             "by": core.actor(), "kind": progress.kind_of(cmd)}
     core.write_json(os.path.join(d, "meta.json"), meta)
@@ -204,8 +208,37 @@ def start(d):
     backend.start_window(j["id"], j["name"], j["cwd"], [sys.executable, "-I", JOB_EXEC, d])
 
 
+RUN_FLAGS = {"-f": "follow", "--follow": "follow", "--no-window": "no_window"}
+RUN_OPTS = {"--after": "after", "--probe": "probe"}
+
+
+def leading_options(a):
+    """`job run NAME --after X -- CMD`: options between NAME and `--` (or the command) belong to job, not CMD."""
+    words = list(a.cmd)
+    while words:
+        w, val = words[0], None
+        if "=" in w and w.split("=", 1)[0] in RUN_OPTS:
+            w, val = w.split("=", 1)
+        if w in RUN_FLAGS:
+            setattr(a, RUN_FLAGS[w], True)
+            words.pop(0)
+        elif w in RUN_OPTS:
+            words.pop(0)
+            if val is None:
+                if not words:
+                    raise core.JobError(f"{w} needs a value")
+                val = words.pop(0)
+            if RUN_OPTS[w] == "after":
+                a.after = a.after + [val]
+            else:
+                a.probe = val
+        else:
+            break
+    return words[1:] if words[:1] == ["--"] else words
+
+
 def cmd_run(a):
-    words = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    words = leading_options(a)
     cmd = words[0] if len(words) == 1 else shlex.join(words)
     cwd = os.getcwd()
     after = [parse_dep(s, cwd) for s in a.after]
@@ -365,11 +398,14 @@ def cmd_wait(a):
                 if not os.path.isdir(d):
                     print(f"{j['name']}: gone. Its files were deleted.")
                     return core.GONE
+                jj = core.load(d)
+                standing = core.standing(jj)                 # already asking or stalled: no new event will come
+                if standing:
+                    return out(a, jj, standing, core.TIMEOUT, hints=hints_running(jj, again))
                 if not os.path.exists(wpath):
                     j = core.load(d)
                     return out(a, j, f"the watch was removed; {core.summary(j)}", core.INTERRUPTED,
                                hints=hints_running(j, again))
-                jj = core.load(d)
                 if jj["state"] in core.ENDED:            # the event can be missed if the file rotated twice
                     return finish_ended(a, jj, pattern, again)
                 ensure_daemons()                         # restarts jobd if it died
@@ -475,7 +511,7 @@ def live(j, verb):
 
 
 def cmd_send(a):
-    j = live(need(a.name), "send to")
+    j = live(need(a.name, local=True), "send to")
     pane = j["run"].get("pane")
     if a.keys:
         backend.send_raw(pane, a.text)
@@ -488,7 +524,7 @@ def cmd_send(a):
 
 
 def cmd_control(a):
-    j = need(a.name)
+    j = need(a.name, local=True)
     if a.sub == "stop" and j["state"] == "queued":
         raise core.JobError(f"{j['name']} is queued; it has not started. Remove it with: job cancel {ref_for(j)}")
     live(j, a.sub)
@@ -506,7 +542,7 @@ def cmd_control(a):
 
 
 def cmd_cancel(a):
-    j = need(a.name)
+    j = need(a.name, local=True)
     if j["state"] != "queued":
         raise core.JobError(f"{j['name']} is {j['state']}, not queued; job stop ends a running job")
     core.write_json(os.path.join(j["dir"], "stop.json"), {"by": core.actor(), "t": time.time(), "cancel": True})
@@ -515,13 +551,15 @@ def cmd_cancel(a):
 
 
 def cmd_rerun(a):
-    j = need(a.name)
+    j = need(a.name, local=True)
     if j["state"] in core.LIVE:
         raise core.JobError(f"{j['name']} is {j['state']}; stop it first")
     words = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
     cmd = (words[0] if len(words) == 1 else shlex.join(words)) if words else j["cmd"]
+    if not os.path.isdir(j["cwd"]):
+        raise core.JobError(f"its directory {j['cwd']} is gone")
     os.chdir(j["cwd"])
-    return cmd_run(argparse.Namespace(name=j["name"], cmd=[cmd], after=[], probe=j.get("probe"), session=j.get("session"),
+    return cmd_run(argparse.Namespace(name=j["name"], cmd=["--", cmd], after=[], probe=j.get("probe"), session=j.get("session"),
                                       id=None, follow=a.follow, no_window=False))
 
 
@@ -557,7 +595,7 @@ def check_watch(w):
 
 
 def cmd_watch(a):
-    j = need(a.name)
+    j = need(a.name, local=a.op != "ls")
     d, wd = j["dir"], os.path.join(j["dir"], "watch")
     prune_watches(d)
     ws = {w["name"]: w for w in core.watches(d)}
@@ -625,6 +663,15 @@ def edit_in_editor(w):
         os.unlink(path)
 
 
+def cmd_top(a):
+    """The live view, `job-top`: its own program because it needs Textual (run through uv)."""
+    top = os.path.join(HERE, "job-top")
+    try:
+        os.execv(top, [top])
+    except OSError as e:
+        raise core.JobError(f"cannot start {top}: {e} (it needs uv: https://docs.astral.sh/uv/)")
+
+
 # ------------------------------------------------------------------ main
 def cmd_help(a):
     if a.topic:
@@ -688,6 +735,7 @@ def parser():
     wt.add_argument("-a", dest="after", type=int, metavar="LINE")
     wt.add_argument("-i", dest="idle", type=float, metavar="SEC")
     wt.add_argument("--action", choices=["notify", "stop", "wake"])
+    sub.add_parser("top", help="live view of every job (and Claude Code's own commands, read-only)")
     sub.add_parser("help", help="help on a topic").add_argument("topic", nargs="?")
     return ap
 
@@ -696,7 +744,7 @@ def main():
     a = parser().parse_args()
     handler = {"run": cmd_run, "wait": cmd_wait, "ls": cmd_ls, "log": cmd_log, "send": cmd_send, "stop": cmd_control,
                "pause": cmd_control, "resume": cmd_control, "cancel": cmd_cancel, "rerun": cmd_rerun,
-               "attach": cmd_attach, "watch": cmd_watch, "help": cmd_help}[a.sub]
+               "attach": cmd_attach, "watch": cmd_watch, "top": cmd_top, "help": cmd_help}[a.sub]
     try:
         code = handler(a)
     except core.JobError as e:

@@ -242,7 +242,10 @@ def pids(j):
     if run.get("unit"):
         cg = unit_props(j["id"]).get("ControlGroup", "")
         try:
-            return [int(x) for x in open(f"/sys/fs/cgroup{cg}/cgroup.procs").read().split()] if cg else []
+            if not cg:
+                return []
+            with open(f"/sys/fs/cgroup{cg}/cgroup.procs") as f:
+                return [int(x) for x in f.read().split()]
         except (OSError, ValueError):
             return []
     pg, out = run.get("pgid"), []
@@ -259,7 +262,8 @@ def pids(j):
 def _stat(pid):
     """(state, ppid, pgrp, utime+stime ticks) from /proc/<pid>/stat."""
     try:
-        raw = open(f"/proc/{pid}/stat").read()
+        with open(f"/proc/{pid}/stat") as f:
+            raw = f.read()
     except OSError:
         return None
     rest = raw[raw.rfind(")") + 2:].split()
@@ -275,6 +279,63 @@ def paused(j, ps=None):
     return bool(states) and all(s == "T" for s in states)
 
 
+def runs(pid, *needles):
+    """pid is alive and its command line contains every needle: a recorded pid that the system reused (after a
+    reboot, say) is not ours."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read()
+    except OSError:
+        return False
+    return all(n.encode() in cmd for n in needles)
+
+
+def stdout_holders(pattern):
+    """{path: [pid, ...]} of this user's processes whose stdout is a file whose path matches `pattern`."""
+    out, rx = {}, re.compile(pattern)
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            path = os.readlink(f"/proc/{p}/fd/1")
+        except OSError:
+            continue
+        if rx.search(path):
+            out.setdefault(path, []).append(int(p))
+    return out
+
+
+def proc_info(pid):
+    """{'cmdline': [...], 'cwd', 'pgrp', 'state', 'started'} of a process, or None when it is gone."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+        with open(f"/proc/{pid}/stat") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    rest = raw[raw.rfind(")") + 2:].split()
+    return {"cmdline": argv, "cwd": cwd, "state": rest[0], "pgrp": int(rest[2]),
+            "started": _boot_time() + int(rest[19]) / os.sysconf("SC_CLK_TCK")}
+
+
+@functools.lru_cache(None)
+def _boot_time():
+    with open("/proc/stat") as f:
+        for line in f:
+            if line.startswith("btime "):
+                return int(line.split()[1])
+    return 0
+
+
+def signal_group(pgrp, sig):
+    try:
+        os.killpg(pgrp, sig)
+    except ProcessLookupError:
+        pass
+
+
 def cpu_seconds(ps):
     hz = os.sysconf("SC_CLK_TCK")
     return sum(s[3] for s in (_stat(p) for p in ps) if s) / hz
@@ -284,9 +345,10 @@ def io_bytes(ps):
     total = 0
     for p in ps:
         try:
-            for line in open(f"/proc/{p}/io"):
-                if line.startswith("write_bytes:"):
-                    total += int(line.split()[1])
+            with open(f"/proc/{p}/io") as f:
+                for line in f:
+                    if line.startswith("write_bytes:"):
+                        total += int(line.split()[1])
         except (OSError, ValueError):
             pass
     return total

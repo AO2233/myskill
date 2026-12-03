@@ -7,10 +7,14 @@
 
 Upper panel: jobs of every project, dependents under the job they wait for. Middle: the selected job's terminal.
 Lower: its facts (metrics, phase, urls), watches and latest events.
+
+Claude Code's own commands (foreground or background, not made jobs) are listed too, marked "claude", read-only:
+their output and progress, pause and stop; no terminal to type into (lib/harness.py).
 """
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -18,6 +22,7 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 import backend  # noqa: E402
+import harness  # noqa: E402
 import jobcore as core  # noqa: E402
 from rich.text import Text  # noqa: E402
 from textual.app import App, ComposeResult  # noqa: E402
@@ -137,6 +142,7 @@ class JobTop(App):
     def on_mount(self):
         self.lock = core.hold_lock("job-top")         # tells `job run` a window is open (None: another one is)
         self.rows, self.ids, self.tick, self.confirm, self.host = [], [], 0, 0, Host()
+        self.claude = harness.Tasks()
         self.query_one("#jobs").border_title = "jobs"
         t = self.query_one(DataTable)
         for label, key, width in self.COLUMNS:
@@ -153,7 +159,13 @@ class JobTop(App):
         self.run_worker(self.fetch, thread=True, exclusive=True)
 
     def fetch(self):
-        rows, vitals = tree(core.jobs(None)), self.host.sample()
+        try:
+            extra = self.claude.scan()
+        except OSError as e:                             # no /proc: no Claude Code rows, the jobs still show
+            core.log_error("job-top claude tasks", e)
+            extra = []
+        rows, vitals = tree(core.jobs(None)) + [(t, 0) for t in sorted(extra, key=lambda t: -t["started"])], \
+            self.host.sample()
         self.call_from_thread(self.apply, rows, vitals)
 
     def apply(self, rows, vitals):
@@ -173,9 +185,11 @@ class JobTop(App):
                     t.update_cell(j["id"], key, value)
         counts = {}
         for j, _ in rows:
-            s = "asking" if j["status"].get("asking") else "stalled" if j["status"].get("stalled") else j["state"]
+            s = "claude" if j.get("harness") and j["state"] != "ended" else "asking" if j["status"].get("asking") \
+                else "stalled" if j["status"].get("stalled") else j["state"]
             counts[s] = counts.get(s, 0) + 1
-        sub = [f"{counts[s]} {s}" for s in ("running", "queued", "paused", "asking", "stalled", "failed") if counts.get(s)]
+        sub = [f"{counts[s]} {s}" for s in ("running", "queued", "paused", "asking", "stalled", "failed", "claude")
+               if counts.get(s)]
         if core.recent_errors(time.time() - 600):
             sub.append(f"errors: {core.home(core.ERRORS)}")
         self.query_one("#jobs").border_subtitle = " · ".join(sub)
@@ -189,6 +203,9 @@ class JobTop(App):
     # ---------------------------------------------------------- rendering
     def glyph(self, j):
         st = j["status"]
+        if j.get("harness"):
+            return Text("·", style=MUTED) if j["state"] == "ended" else \
+                Text("‖", style=YELLOW) if j["state"] == "paused" else Text("◆", style=PULSE[self.tick % len(PULSE)])
         if j["state"] == "running" and st.get("asking"):
             return Text("?", style=f"bold {YELLOW}")
         if j["state"] == "running" and st.get("stalled"):
@@ -197,8 +214,24 @@ class JobTop(App):
             return Text("●", style=PULSE[self.tick % len(PULSE)])
         return Text(core.GLYPH[j["state"]], style=STATE_STYLE[j["state"]])
 
+    def claude_cells(self, j, now):
+        p, s = j["status"].get("progress"), j["state"]
+        name = Text("claude ", style=SKY) + Text(j["name"][:15], style=MUTED if s == "ended" else "")
+        if s == "ended":
+            prog = Text("ended", style=MUTED)
+        elif p and p.get("frac") is not None:
+            prog = bar(p["frac"]) + Text(f" {p['frac'] * 100:3.0f}%", style="bold")
+        else:
+            prog = Text(s, style=YELLOW if s == "paused" else MUTED)
+        detail = Text((p or {}).get("detail") or j["status"].get("last") or "", style=MUTED)
+        age = Text(core.dur(now - (j["ended"] or j["started"])), style=MUTED, justify="right")
+        proj = Text(os.path.basename(j["cwd"]) or "/", style=MUTED)
+        return self.glyph(j), name, prog, detail, Text(""), Text(""), age, proj
+
     def cells(self, j, depth):
         now, s, st = time.time(), j["state"], j["status"]
+        if j.get("harness"):
+            return self.claude_cells(j, now)
         p = st.get("progress")
         name = Text(("  " * (depth - 1) + "└ " if depth else "") + j["name"], style=MUTED if s in ("done", "stopped", "cancelled") else "")
         detail, rate, eta = Text(""), Text(""), Text("")
@@ -252,6 +285,13 @@ class JobTop(App):
             facts.update("")
             return
         room = max(1, out.size.height - 2)
+        if j.get("harness"):
+            rows = [l for l in harness.tail(j["out"]) if l.strip()]
+            log.update(Text("\n".join(rows[-room:]), no_wrap=True, overflow="crop"))
+            out.border_title = "claude: " + j["name"][:60]
+            out.border_subtitle = "read-only: p pause  ·  x stop  ·  " + core.home(j["cwd"])
+            facts.update(self.claude_facts(j))
+            return
         pane = (j.get("run") or {}).get("pane")
         screen = backend.capture(pane) if j["state"] in ("running", "paused") else None
         if screen is not None:
@@ -267,6 +307,16 @@ class JobTop(App):
         out.border_subtitle = ("enter  open terminal  ·  " if screen is not None else "") + \
             f"{j.get('cmd', '')[:70]}  ·  {core.home(j.get('cwd', ''))}"
         facts.update(self.facts_text(j))
+
+    def claude_facts(self, j):
+        t = Text()
+        for k, v in (("command", j["cmd"][:300]), ("session", j["session"]), ("process", f"group {j['pgid']}"),
+                     ("output", core.home(j["out"]))):
+            t.append(f"{k:<10}", style=MUTED)
+            t.append(f"{v}\n")
+        t.append("Claude Code runs it, not job: no terminal to type into; its exit status is Claude Code's.",
+                 style=MUTED)
+        return t
 
     def facts_text(self, j):
         st, t = j["status"], Text()
@@ -362,13 +412,26 @@ class JobTop(App):
 
     def on_data_table_row_selected(self, _):
         j = self.selected()
+        if j and j.get("harness"):
+            self.flash("Claude Code's command has no terminal: read-only (p pause, x stop)")
+            return
         if not j or j["state"] not in ("running", "paused"):
             self.flash("this job has no terminal")
             return
         self.job("attach", j["id"], interactive=True)
 
+    def claude_signal(self, j, sig):
+        if j["state"] == "ended":
+            return
+        if sig == signal.SIGTERM:
+            backend.signal_group(j["pgid"], signal.SIGCONT)
+        backend.signal_group(j["pgid"], sig)
+        self.set_timer(0.7, self.load)
+
     def action_pause(self):
         j = self.selected()
+        if j and j.get("harness"):
+            return self.claude_signal(j, signal.SIGCONT if j["state"] == "paused" else signal.SIGSTOP)
         if j and j["state"] in ("running", "paused"):
             self.job("resume" if j["state"] == "paused" else "pause", j["id"])
 
@@ -379,7 +442,10 @@ class JobTop(App):
         if self.confirm and time.time() - self.confirm < 3:
             self.confirm = 0
             self.show_keys()
-            self.job("stop", j["id"])
+            if j.get("harness"):
+                self.claude_signal(j, signal.SIGTERM)
+            else:
+                self.job("stop", j["id"])
         else:
             self.confirm = time.time()
             self.show_keys(f"press x again to stop {j['name']}")
@@ -387,6 +453,8 @@ class JobTop(App):
 
     def action_rerun(self):
         j = self.selected()
+        if j and j.get("harness"):
+            return self.flash("Claude Code's command: ask Claude to run it again")
         if not j or j["state"] in core.LIVE:
             self.flash("rerun works on ended jobs (stop it first)")
             return
@@ -399,7 +467,7 @@ class JobTop(App):
 
     def action_edit(self):
         j = self.selected()
-        if not j:
+        if not j or j.get("harness"):
             return
         ws = [w for w in core.watches(j["dir"]) if core.watch_live(w)]
         if not ws:

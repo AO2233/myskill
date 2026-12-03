@@ -1,16 +1,15 @@
-# job v2 — design
+# job — design
 
-Status: implemented on branch `job-v2`. This file records the decisions; the code follows it.
+This file records the decisions; the code follows it.
 
 ## Goals
 
-1. Fix every known defect of v1 (list at the end).
-2. Unix philosophy: small programs, one job each, text in and out; nothing optional lives in the core.
-3. Two-way sync between the user and the agent.
-4. Error handling that is argued for and tested.
-5. Per-kind display without an unbounded plugin surface.
-6. Dependencies and follow-up actions between jobs.
-7. Watch conditions that are visible and editable.
+1. Unix philosophy: small programs, one job each, text in and out; nothing optional lives in the core.
+2. Two-way sync between the user and the agent.
+3. Error handling that is argued for and tested.
+4. Per-kind display without an unbounded plugin surface.
+5. Dependencies and follow-up actions between jobs.
+6. Watch conditions that are visible and editable.
 
 Non-goals: macOS/Windows (TODO.md stays; Linux-only calls are kept in one module, `backend.py`, so the port has one seam), multiple machines.
 
@@ -23,9 +22,8 @@ Non-goals: macOS/Windows (TODO.md stays; Linux-only calls are kept in one module
 | agent burden | minimal: four commands, a short SKILL.md, one-line context; everything else is opt-in (below) |
 | `job wait` exit status | like `timeout(1)`: the command's own status when it ended; 124 timeout / idle / stalled; 125 job gone; 126 interrupted by a user action. First report line names the event; `--json` gives it structured |
 | Claude Code hook rewriting | kept, moved to `job-hook`; `JOB_NO_WRAP=1` turns it off |
-| tmux | own server `tmux -L job` under unit `jobd-tmux`, as in v1 |
+| tmux | own server `tmux -L job` under unit `jobd-tmux` |
 | language | Python stdlib for everything but `job-top` (Textual via `uv run --script`) |
-| compatibility with v1 | none: v1 state, commands and flags are dropped; v2 replaces v1 |
 
 ## Programs
 
@@ -34,7 +32,7 @@ Non-goals: macOS/Windows (TODO.md stays; Linux-only calls are kept in one module
 | `job` | CLI for people and agents: `run ls log wait send stop pause resume cancel rerun attach watch help` | `meta.json`, `env.json` (once, at creation), `watch/*.json`, `stop.json`, appends to `events` |
 | `job-exec` | runs inside the job's tmux pane: systemd scope, pipe-pane to `out.log`, records the end | `run.json`, `exit.json`, appends `ended` |
 | `jobd` | daemon (user unit `jobd`): activity, progress, asking, stalled; evaluates watches; starts queued jobs whose dependencies are met | `status.json`, appends to `events` |
-| `job-top` | TUI, read-only; every action is a `job` command | nothing |
+| `job-top` | TUI (`job top` execs it; separate only for its Textual dependency); every action on a job is a `job` command; also lists Claude Code's own commands read-only (`lib/harness.py`) | nothing |
 | `job-hook` | Claude Code adapter: `pre`, `session`, `prompt`, `statusline` | nothing |
 | `job-notify` | follows `events`, sends desktop notifications | nothing |
 
@@ -50,7 +48,7 @@ Shared code: `lib/jobcore.py` (paths, atomic I/O, state reading, exit-code table
   run/                    locks and logs of jobd and job-notify
   projects/<project>/
     events                JSONL, append-only, one write() per line; rotated at 4 MiB to events.1
-    <id>/meta.json          v, id, name, kind, cmd, cwd, created, session, after, probe   — job, once
+    <id>/meta.json          id, name, kind, cmd, cwd, created, session, after, probe   — job, once
     <id>/out.log            raw pty bytes                                                 — tmux pipe-pane
     <id>/run.json           pane, pid, pgid, started, unit                                 — job-exec
     <id>/exit.json          code, signal, ended, by, error                                 — job-exec
@@ -60,7 +58,7 @@ Shared code: `lib/jobcore.py` (paths, atomic I/O, state reading, exit-code table
     <id>/watch/<name>.json  match, idle, timeout, owner, action, edited_by                 — job watch / job wait
 ```
 
-Job ids are unique across projects, so `job log ID` works from anywhere; `job ls` shows the current project, `job ls --all` every project, and an empty `job ls` says how many jobs run elsewhere.
+Job ids are unique across projects, so `job log ID` works from anywhere; names reach other projects only for reading (`log`, `wait`, `--after`): `stop`, `pause`, `resume`, `send`, `cancel`, `rerun` and watch changes take this project's names only; `job ls` shows the current project, `job ls --all` every project, and an empty `job ls` says how many jobs run elsewhere.
 
 Readers (`ls`, `log`, `wait`, `top`, hooks, status line) never write. Notifications come from `job-notify`, so they fire whether or not anyone is looking.
 
@@ -76,7 +74,7 @@ job log NAME [-n N]            numbered output
 ```
 
 - SKILL.md covers these four and the exit-status table, in about 40 lines. Watches, dependencies, probes, `::job` lines, send/stop/pause are each one line pointing to `job help TOPIC`, read only when needed.
-- Defaults do the right thing: `job wait` with no options returns on end, on `asking` and on `stalled`, so the agent need not pick `-i`.
+- Defaults do the right thing: `job wait` with no options returns on end, on `asking` and on `stalled`, so the agent need not pick `-i`. A job already asking or stalled when the wait starts returns at once (`core.standing`: `status.json` says so and nothing — output, `send`, `resume` — happened after jobd wrote it), since those events fire only on the change.
 - Context injection is one line, only when something changed since the last prompt (a job ended, asks, stalled, or the user acted), only for the current project.
 - The hook rewrites background Bash into `job run`, so an agent that forgets the skill still gets jobs.
 
@@ -105,7 +103,7 @@ CPU, disk and network say whether a job is alive, never how far it is (aria2 pre
 Samples and other facts come from three sources, highest priority first, in a fixed vocabulary: `progress DONE [TOTAL [UNIT]]` (or `progress 42%`), `eta SEC`, `rate BYTES/S`, `metric NAME VALUE`, `phase TEXT`, `url URL`, `artifact PATH`, `asking TEXT`. `job-top` renders only these (bar, sparkline per metric, link, path).
 
 1. **The program says it**: lines `::job progress 0.42`, `::job metric loss 0.31` in its output (cf. GitHub Actions workflow commands). Scripts the agent writes should do this.
-2. **Generic heuristics**: v1's `%`, `a/b`, tqdm, sizes, ETA rules.
+2. **Generic heuristics**: `%`, `a/b`, tqdm, sizes, ETA rules.
 3. **Probes**: any executable that reads output on stdin and prints vocabulary lines; chosen by `--probe NAME` or by a match rule in `~/.config/job/probes.d/*.json` (`{"match": REGEX, "probe": PATH}`).
 
 Plugins extend how data is obtained, never how it is drawn; the vocabulary is the boundary.
@@ -118,6 +116,10 @@ Plugins extend how data is obtained, never how it is drawn; the vocabulary is th
 
 A watch is a file, not argv. `job wait train -m nan -i 600` writes `train/watch/wait-<pid>.json`, then blocks on events for that job; `jobd` evaluates watches and appends `watch-fired`. `job watch ls|add|edit|rm` and `e` in `job-top` change them; an edit appends `watch-edited` with old and new values, which ends the waiting `job wait` (126) with a report the agent can act on. `action`: `wake` (a waiting `job wait` returns), `notify` (the default for `job watch add`), or `stop`. To start another job when a watch fires, queue it with `--after JOB@WATCH`.
 
+## Claude Code's own commands (read-only)
+
+Claude Code writes every Bash command's output, foreground or background, to `$TMPDIR/claude-<uid>/<project>/<session>/tasks/<task>.output`, and its shell, a process group leader, runs `… eval '<command>' …`. `lib/harness.py` finds the live ones through `/proc/*/fd/1` (`backend.stdout_holders`), and `job-top` lists those that ran 3 s or more and are not already jobs, with progress from the same heuristics. Their only controls are signals to the process group (pause, resume, stop): no terminal exists to type into, and the exit status is not recorded. Making them interactive means making them jobs before they start, which is the hook's job.
+
 ## Errors
 
 - Fail loudly with the reason; no `except Exception: pass` outside the boundaries below.
@@ -126,28 +128,4 @@ A watch is a file, not argv. `job wait train -m nan -i 600` writes `train/watch/
 
 ## Tests
 
-`unittest`, stdlib only, `python3 -m unittest discover skills/job/tests`. Each test gets a private tmux server (`-L job-test-<rand>`) and `JOB_STATE` dir; systemd tests use real `--user` scopes and are skipped without a user bus. Cases, at least: exit by signal; command exiting 2 and 124; user split of a job window; pane closed; tmux server killed; corrupted and missing JSON; two concurrent writers; jobd down; multi-argument commands; `--after` chains incl. unmet dependencies; watch edited by the user during `job wait`; hook given malformed input.
-
-## v1 defects this fixes
-
-| defect | fix |
-|---|---|
-| `snapshot()` writes probe.json and notifies; racy; nothing fires when nobody reads | `jobd` is the only writer of derived state; `job-notify` the only notifier |
-| `wait` returns 0 for a job it cannot find, and 2 for both "stalled" and "exited 2" | exit table above |
-| `send`/`capture` target the window, i.e. its active pane | target the pane id stored in `meta.json` |
-| `wait` runs a full `snapshot()` every 5 s | reads one `status.json`, blocks on `events` |
-| `log` crashes without `out.log`; silent `except`s | explicit errors; boundaries only |
-| `ensure_window` scans /proc and assumes gnome-terminal | moved to `job-top --ensure-window`, terminal from `$JOB_TERMINAL` |
-| `wait` output not agent-oriented | agent-jobs style: event first, numbered lines, next commands; `-m`, `-i`, `-t` |
-| aria2 branches all through the core | gone: downloads are ordinary jobs, progress from the generic model |
-
-## Order of work
-
-1. `jobcore`, `backend`, `job-exec`, `job run/ls/log/send/stop/pause/resume/rerun` + tests.
-2. `jobd` (status, probes, stall/asking), `job wait` + watches + events + tests.
-3. `--after` dependencies + tests.
-4. `job-notify`, `job-hook`, status line.
-5. `job-top` (tree, watches, events, metrics).
-6. SKILL.md, README, install.sh, TODO.md.
-
-Work happens in the worktree `~/Project/myskill-v2` (branch `job-v2`), never in the checkout `~/.claude/skills/job` links to: that one is live. Each step is its own commit; v1 code is deleted, not kept alongside.
+`unittest`, stdlib only, `python3 -m unittest discover skills/job/tests`. Each test gets a private tmux server (`-L job-test-<rand>`) and `JOB_HOME` dir; systemd tests use real `--user` scopes and are skipped without a user bus. Cases, at least: exit by signal; command exiting 2 and 124; user split of a job window; pane closed; tmux server killed; corrupted and missing JSON; two concurrent writers; jobd down; multi-argument commands; `--after` chains incl. unmet dependencies; watch edited by the user during `job wait`; hook given malformed input.

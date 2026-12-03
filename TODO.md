@@ -32,7 +32,7 @@ This file is written for an agent working **on the target machine**. Do the sect
 
 Tools: `brew install tmux uv`. tmux works as on Linux, so **keep tmux for terminals**; replace only systemd and `/proc`.
 
-- [ ] **Supervision**: v2's no-systemd mode is already the macOS plan: jobs run in their pane's process group (`run.json` records `pgid`), daemons are detached processes (`ensure_daemon`), tmux daemonizes itself. Make `backend.systemd()` return False on Darwin and check that everything works.
+- [ ] **Supervision**: The no-systemd mode is already the macOS plan: jobs run in their pane's process group (`run.json` records `pgid`), daemons are detached processes (`ensure_daemon`), tmux daemonizes itself. Make `backend.systemd()` return False on Darwin and check that everything works.
 - [ ] **`pids()`, `_stat()`, `cpu_seconds()`, `paused()`**: no `/proc`. Use `ps -A -o pid=,pgid=,stat=,time=` (one call per tick, parsed) — state `T` means stopped.
 - [ ] **`io_bytes()`, `socket_rx()`**: no per-process IO counters without root. Return 0 / `{}`; stall detection then rests on output growth and CPU time, which is acceptable. Optional: `nettop -P -L 1 -x` for rx bytes.
 - [ ] **`notify()`**: `osascript -e 'display notification "<body>" with title "<title>"'` (escape quotes); `terminal-notifier` if installed.

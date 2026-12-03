@@ -182,7 +182,7 @@ class Daemon:
     def lost(self, j, t, now):
         """No exit record and job-exec, which writes it, is gone: the end will never be recorded."""
         run = j.get("run") or {}
-        if core.pid_alive(run.get("pid") or 0) or os.path.exists(os.path.join(j["dir"], "exit.json")):
+        if backend.runs(run.get("pid") or 0, "job-exec", j["dir"]) or os.path.exists(os.path.join(j["dir"], "exit.json")):
             return False
         ps = backend.pane_state(run.get("pane"))
         self.finish(j, "lost", "its recorder (job-exec) died without an exit record" +
@@ -336,7 +336,14 @@ class Daemon:
                 continue
             hit = None
             if w.get("match"):
-                hit = self.scan(j, t, ws, re.compile(w["match"]))
+                try:
+                    rx = re.compile(w["match"])
+                except re.error as e:
+                    if not ws.get("bad"):
+                        ws["bad"] = True
+                        core.emit(j["project"], j, "watch-broken", "system", watch=name, error=f"bad match: {e}")
+                    continue
+                hit = self.scan(j, t, ws, rx)
             if hit:
                 self.fire(j, w, ws, fired, now, reason="match", line=hit[0], text=hit[1][:300])
             elif w.get("idle") and not final:

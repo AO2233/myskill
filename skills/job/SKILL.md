@@ -28,8 +28,8 @@ The first report line always says which, so 124 from the command and 124 from a 
 - **Woken**: Claude Code, OpenCode: `job wait NAME` as a background task. Elsewhere: `job wait NAME -t 540` in the foreground, repeated.
 - **Automatic**: background Bash and known-long commands (installs, builds, downloads, training) already become `job run -f`; the Bash description is the job name.
 - **Context**: each prompt gets one line about jobs that ended, ask or stalled, and what the user did to them since your last turn. Answer progress questions from `job ls`, not memory.
-- **Commands**: self-contained (`cd`, `source .venv/bin/activate`, `uv run`); non-interactive flags (`-y`); with `| tee`, start with `set -o pipefail;`. Never type secrets: ask the user to answer in the terminal (`job top`, Enter).
+- **Commands**: self-contained (`cd`, `source .venv/bin/activate`, `uv run`); non-interactive flags (`-y`); with `| tee`, start with `set -o pipefail;`. Never type secrets: ask the user to answer in the terminal (`job top`, select the job, Enter).
 - **Your scripts** can report: `echo "::job progress $i $n steps"`, `echo "::job metric loss $l"`. Downloads need nothing special: `job run dl -- aria2c -c -x16 URL`.
 - **Before ending a reply**, run `job ls`: every running job either has a `job wait` that will wake you, or the user knows what it waits for.
 
-More, when needed: `job help TOPIC` — `wait`, `watch` (conditions the user can see and edit), `after` (run when another job ends: `--after build:ok`), `report` (`::job` lines), `probe`, `files`. `job send NAME y` answers a prompt; `job stop|pause|resume|rerun NAME`.
+More, when needed: `job help TOPIC` — `wait`, `watch` (conditions the user can see and edit), `after` (run when another job ends: `--after build:ok`), `report` (`::job` lines), `probe`, `files`. `job send NAME y` answers a prompt; `job stop|pause|resume|rerun NAME` (names of this project only; ids reach any). `job top` is the user's live view.
