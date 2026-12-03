@@ -21,33 +21,27 @@ then the output around it with line numbers, then the commands you likely need n
 | `-m` matched | 0 (the report marks the line; pass it as `-a` for the next match) |
 | `-t`/`-i` passed, it asks for input, or it stalled | 124 |
 | the job is gone | 125 |
-| the user acted on it (pause, stop, typed, edited your watch) | 126 |
+| the user acted on it (paused, resumed, stopped, typed, edited or removed your watch) | 126 |
 
 The first report line always says which, so 124 from the command and 124 from a timeout can't be confused.
 
 - **Woken**: Claude Code, OpenCode: `job wait NAME` as a background task. Elsewhere: `job wait NAME -t 540` in the foreground, repeated.
+- **After "asks" or "stalled"**, act first (answer, read `job log`, ask the user): waiting again returns at once while the job still asks or is stalled.
 - **Automatic**: background Bash and known-long commands (installs, builds, downloads, training) already become `job run -f`; the Bash description is the job name.
 - **Context**: each prompt gets one line about jobs that ended, ask or stalled, and what the user did to them since your last turn. Answer progress questions from `job ls`, not memory.
-- **Commands**: self-contained (`cd`, `source .venv/bin/activate`, `uv run`); non-interactive flags (`-y`); with `| tee`, start with `set -o pipefail;`. Never type secrets: ask the user to answer in the terminal (`job top`, select the job, Enter).
+- **Commands**: self-contained (`cd`, `source .venv/bin/activate`, `uv run`); non-interactive flags (`-y`); with `| tee`, start with `set -o pipefail;`.
+- **Input**: a command that may prompt (sudo, logins, confirmations) goes through `job run`, never plain Bash, which can't take input and just hangs. Never type secrets: ask the user to answer in the terminal (`job top`, select the job, Enter).
 - **Your scripts** report: `echo "::job progress $i $n steps"`, `echo "::job metric loss $l"`, `echo "::job phase eval"`: the best progress, ETA and stall detection.
-- **Names**: short and meaningful (`train-lora`, `dl-qwen`), unique within the project.
+- **Names**: short and meaningful (`train-lora`, `dl-qwen`). A name means the newest job of that name; reuse it only for the same work run again.
 - **Before ending a reply**, run `job ls`: every running job either has a `job wait` that will wake you, or the user knows what it waits for.
 
 ## Patterns
 
 - **Pipeline**: `job run train --after dl:ok -- …`, `job run eval --after train:ok -- …`; on failure `--after train:fail`.
 - **Milestone**: `job watch add train ckpt -m 'saved checkpoint-5000'`, then `job run eval5k --after train@ckpt -- …`.
-- **Server**: `job wait srv -m 'Listening|ready|Traceback'`, then go on while it runs.
+- **Server**: `job wait srv -m 'Listening|ready|Traceback'`; read the marked line (it may be the Traceback), then go on while it runs.
 - **Stop on a condition** (when the user wants it): `job watch add train guard -m nan --action stop`.
 - **Download**: `job run dl -- aria2c -c -x16 URL`; always `-c`, so `job rerun dl` resumes.
+- **Quiet jobs** (long links, data prep) are reported stalled after 3 minutes with no output, CPU, disk or network: read `job log` before calling it a failure. The threshold is the user's (`JOB_STALL`).
 
-## Watch out
-
-- Tools that redraw their progress every second (aria2c, some downloaders) never count as stalled, even when stuck at
-  0 B/s: wait with `-t 1800` and check the speed in `job ls`.
-- A job quiet for 3 minutes (no output, CPU, disk or network: long links, data prep) is reported stalled. Look at
-  `job log` before calling it a failure. The threshold is the user's setting (`JOB_STALL`), not yours.
-- `◆ claude` rows in `job top` are your plain Bash commands: the user can only watch and stop them. Anything that may
-  need input (sudo, prompts, logins) goes through `job run`.
-
-More, when needed: `job help TOPIC` — `wait`, `watch` (conditions the user can see and edit), `after` (run when another job ends: `--after build:ok`), `report` (`::job` lines), `probe`, `files`. `job send NAME y` answers a prompt; `job stop|pause|resume|rerun NAME` (names of this project only; ids reach any). Jobs are kept until deleted: `job rm` only when the user asks. `job top` is the user's live view.
+More, when needed: `job help TOPIC` — `wait`, `watch` (conditions the user can see and edit), `after` (run when another job ends), `report` (`::job` lines), `probe`, `files`. `job send NAME y` answers a prompt, `job send NAME --keys C-c` interrupts; `job stop|pause|resume|rerun NAME` (names of this project only; ids reach any). Jobs are kept until deleted: `job rm` only when the user asks. `job top` is the user's live view.
