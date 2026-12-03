@@ -24,16 +24,64 @@ JOB = os.path.join(HERE, "job")
 SKIP = re.compile(r"^\s*(sleep|tail|watch|until|while|wait)\b")
 # `job` as a command anywhere (`cd x && job wait y`): wrapping it would make a job that only runs job
 CALLS_JOB = re.compile(r"(^|[;&|(`{]|\$\(|\b(then|do|else)\s)\s*(\S*/)?job(\s|$)")
-LONG = re.compile(r"(^|[;&|(]\s*)(sudo\s+(-\S+\s+)*|env\s+(\w+=\S*\s+)*|time\s+|nice\s+)?("
+LONG = re.compile(r"(^|[;&|({\n]\s*|\b(then|do|else)\s+)(sudo\s+(-\S+\s+)*|env\s+(\w+=\S*\s+)*|time\s+|nice\s+)?("
                   r"uv (pip install|sync|add|tool install)|pip3? install|python3? -m pip install|(npm|pnpm) (i|install|ci)\b"
                   r"|apt(-get)? (install|upgrade|full-upgrade|dist-upgrade)|cargo (build|install)|make\b|cmake --build"
-                  r"|ninja\b|go build|docker (build|pull)|aria2c|wget|curl\s.*-[oO]|hf download|huggingface-cli download"
+                  r"|ninja\b|go build|docker (build|pull)|aria2c|wget|curl\b[^;&|\n]*\s(-[A-Za-z]*[oO]|--output|--remote-name)\b"
+                  r"|hf download|huggingface-cli download"
                   r"|git clone|rsync|yt-dlp|ollama pull|accelerate launch|torchrun|python3? \S*train\S*\.py)")
 WRAPPERS = {"sudo", "nohup", "nice", "ionice", "time", "env", "exec", "stdbuf", "timeout", "command"}
 NOTE = ("ended", "asking", "stalled", "lost", "cancelled")
 USER_ACTS = {"pause": "paused", "resume": "resumed", "stop": "stopped", "send": "typed into", "cancel": "cancelled",
              "watch-edit": "edited a watch on", "watch-rm": "removed a watch on", "watch-add": "added a watch on",
              "started": "started", "queued": "queued"}
+
+
+HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+
+
+def code_only(cmd):
+    """The command with its data blanked out: quoted strings, heredoc bodies, comments and escapes. What is left is
+    what the shell runs as commands, so `echo "pip install x"` or a heredoc mentioning make is not a long command."""
+    out, i, n, pending = [], 0, len(cmd), []
+    while i < n:
+        c = cmd[i]
+        if c == "\\":
+            out.append("  ")
+            i += 2
+        elif c == "'":
+            j = cmd.find("'", i + 1)
+            i = n if j < 0 else j + 1
+            out.append("''")
+        elif c == '"':
+            j = i + 1
+            while j < n and cmd[j] != '"':
+                j += 2 if cmd[j] == "\\" else 1
+            i = j + 1
+            out.append('""')
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+            j = cmd.find("\n", i)
+            i = n if j < 0 else j
+        elif cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and HEREDOC.match(cmd, i):
+            m = HEREDOC.match(cmd, i)
+            pending.append((m.group(3), m.group(1) == "-"))
+            out.append("<<EOF")
+            i = m.end()
+        elif c == "\n" and pending:
+            out.append("\n")
+            i += 1
+            for word, dash in pending:                     # the bodies follow, in order, each up to its word
+                while i < n:
+                    j = cmd.find("\n", i)
+                    j = n if j < 0 else j
+                    line, i = cmd[i:j], j + 1
+                    if (line.lstrip("\t") if dash else line) == word:
+                        break
+            pending = []
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def auto_name(cmd):
@@ -61,7 +109,7 @@ def hook_pre(data):
     cmd = ti.get("command") or ""
     if data.get("tool_name") != "Bash" or not cmd.strip() or SKIP.search(cmd) or os.environ.get("JOB_NO_WRAP") == "1":
         return
-    bare = re.sub(r"'[^']*'|\"[^\"]*\"", "''", cmd)            # quoted text is data, not commands
+    bare = code_only(cmd)                                      # quoted text, heredocs, comments: data
     if CALLS_JOB.search(bare):
         return
     if not ti.get("run_in_background") and not LONG.search(bare):

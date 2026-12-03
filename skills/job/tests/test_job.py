@@ -510,6 +510,25 @@ class ReportTest(Base):
 
 
 class HookTest(Base):
+    def test_long_commands_are_found_only_where_they_run(self):
+        """Quoted text, heredoc bodies and comments are data: a command that only mentions make is not long."""
+        from importlib.machinery import SourceFileLoader
+        mod = SourceFileLoader("job_hook", os.path.join(BIN, "job-hook")).load_module()
+        heredoc = ("cd x && python3 - <<'EOF'\n"
+                   "s.replace('''a''', '''b \"c''')\n"
+                   "print(r\"\\\"q\")\n"
+                   "EOF\n"
+                   "for c in \"make -j8 x\" \"echo job done; pip install x\"; do printf '%s' \"$c\"; done")
+        cases = {heredoc: False, 'echo "pip install x"': False, "git commit -m 'make it faster'": False,
+                 "ls # then make": False, "cat <<EOF\nmake -j8\nEOF\necho ok": False,
+                 "curl -s https://x | grep -o foo": False, "uv run train.py": False,
+                 'echo \\"; pip install x': True, "pip install foo": True, "cd x && make -j8": True,
+                 "cd x\nmake": True, "for d in a b; do make -C $d; done": True, "sudo apt install -y x": True,
+                 "curl -L -o f.tgz https://x": True, "curl -LO https://x": True, "echo $(make)": True,
+                 "cat <<'EOF' > f\nhi\nEOF\npip install x": True, "python train.py": True}
+        for cmd, want in cases.items():
+            self.assertEqual(bool(mod.LONG.search(mod.code_only(cmd))), want, cmd)
+
     def test_pre_rewrites_background_and_long_commands(self):
         data = {"tool_name": "Bash", "session_id": "s1234567xx",
                 "tool_input": {"command": "pip install foo", "description": "Install foo"}}
