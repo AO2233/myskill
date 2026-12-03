@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""job: long-running commands in tmux terminals that you and the agent share.
+
+  job run NAME [--] CMD...            start CMD (one argument: a shell string) in this directory; returns at once
+  job wait NAME [-m RE] [-i S] [-t S] block until the job ends, asks for input, stalls, or the condition holds
+  job ls [--all]                      this project's jobs (every project's with --all)
+  job log NAME [-n N] [-f]            output numbered like cat -n
+  job send NAME TEXT... | --keys K... type into the job's terminal (+ Enter) | send tmux keys such as C-c
+  job stop|pause|resume NAME
+  job rerun NAME [-- CMD...]          run it again in the same directory, optionally with a new command
+  job attach NAME                     open the job's terminal (ctrl-b d to leave)
+  job watch ls|add|edit|rm NAME ...   the conditions waiting on a job, visible and editable
+  job help [TOPIC]                    topics: wait, watch, after, report, probe, files
+
+NAME is a job's name (the newest job of that name, this project first), its id, or a unique id prefix.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
+import backend  # noqa: E402
+import jobcore as core  # noqa: E402
+import progress  # noqa: E402
+
+TAIL = 40
+POLL = float(os.environ.get("JOB_POLL", 0.5))
+JOB_EXEC = os.path.join(HERE, "job-exec")
+
+HELP = {
+    "wait": """job wait NAME [-m REGEX [-a LINE]] [-i SEC] [-t SEC] [-n N] [--json]
+
+Blocks until the job needs you, then prints a report: what happened, where, the output around it numbered like
+cat -n, and the commands you are likely to need next. With no options it returns when the job ends, asks for input
+or stalls. Run it in the background so that you are woken (Claude Code, OpenCode); elsewhere run it in the
+foreground with -t below your tool's time limit and repeat.
+
+  -m REGEX   return when a line of output matches (lines after -a LINE); the report marks the line with '>'
+  -i SEC     return when there has been no new output for SEC seconds
+  -t SEC     return after SEC seconds, to check in
+While it waits, its condition is a watch (`job watch ls NAME`) that the user can see and edit.
+
+""" + core.EXIT_TABLE,
+    "watch": """job watch ls NAME                       the conditions on a job: who set them, what they do
+job watch add NAME WATCH [-m RE] [-a LINE] [-i SEC] [--action notify|stop]
+job watch edit NAME [WATCH] [-m RE] [-a LINE] [-i SEC]   with no options: in $EDITOR
+job watch rm NAME WATCH
+
+A watch is a file, <job>/watch/WATCH.json. `job wait` makes one while it waits (action wake). Others persist until
+removed; when one fires, jobd records it (status.json, event watch-fired) and does its action. Someone editing or
+removing the watch a `job wait` uses ends that wait with status 126 and says what changed.""",
+    "after": """job run NAME --after OTHER[:ok|:fail|:any] [--after OTHER@WATCH] -- CMD
+
+Queues the job; jobd starts it when every dependency holds: OTHER ended with status 0 (:ok, the default), non-zero
+(:fail), either (:any), or OTHER's watch WATCH fired. A dependency that can no longer hold cancels the job.""",
+    "report": """A command can report facts about itself by printing lines (they also stay in its output):
+
+  ::job progress DONE TOTAL [UNIT]    or  ::job progress 42%    or  ::job progress 0.42
+  ::job eta SECONDS|1h2m|1:02:03      ::job rate N
+  ::job metric NAME VALUE             e.g. ::job metric loss 0.314 (job top draws a sparkline)
+  ::job phase TEXT                    ::job url URL                ::job artifact PATH
+
+Without them, progress is read from ordinary output (N%, a/b sizes, step N/M, ETA), the same way for every tool.""",
+    "probe": """A probe reads a job's output on stdin, one line at a time, and prints `::job` lines (job help report).
+Choose one with `job run --probe PATH_OR_NAME`, or match commands to probes in ~/.config/job/probes.d/*.json:
+  {"match": "REGEX on the command", "probe": "/path/to/probe"}
+A name without a slash is looked up in ~/.config/job/probes/.""",
+    "files": f"""Everything lives under {core.home(core.HOME)}/ (JOB_HOME overrides):
+  projects/<cwd with / → ->/events          the project's events, JSONL
+  projects/<...>/<id>/meta.json             what to run (job)       out.log  the terminal's bytes (tmux)
+  projects/<...>/<id>/run.json, exit.json   how it ran (job-exec)    status.json  progress, asking, stalled (jobd)
+  projects/<...>/<id>/watch/*.json          conditions (job)         stop.json  who stopped it (job stop)
+  errors.log                                errors caught by hooks and daemons
+Each file has one writer. Ended jobs are listed for a day and deleted after a week.""",
+}
+
+
+# ------------------------------------------------------------------ helpers
+def ref_for(j):
+    """How to name the job in hints: its name if that resolves to it from here, else its id."""
+    try:
+        return j["name"] if core.resolve(j["name"]) == j["dir"] else j["id"]
+    except core.JobError:
+        return j["id"]
+
+
+def need(ref):
+    j = core.load(core.resolve(ref))
+    if j["state"] == "broken":
+        raise core.JobError(f"job {j['id']} is broken: {j['error']}")
+    return j
+
+
+def span(total, n, mark=None):
+    last = min(total, mark + 5) if mark else total
+    first = 1 if n <= 0 else max(1, last - n + 1)
+    return first, last
+
+
+def cut(line, width=500):
+    return line if len(line) <= width else f"{line[:width]} … (+{len(line) - width} chars)"
+
+
+def report(j, event, n=TAIL, mark=None, hints=()):
+    lines = core.log_lines(j["dir"])
+    while lines and not lines[-1].strip():
+        lines.pop()
+    pane = (j.get("run") or {}).get("pane") or "-"
+    print(f"{j['name']}: {event}")
+    print(f"  id {j['id']} · pane {pane} · cwd {core.home(j['cwd'])}")
+    print(f"  $ {j['cmd'] if len(j['cmd']) < 300 else j['cmd'][:300] + ' …'}")
+    if lines:
+        first, last = span(len(lines), n, mark)
+        more = f" (more: job log {ref_for(j)} -n {min(len(lines), 4 * max(n, TAIL))})" if first > 1 else ""
+        print(f"lines {first}-{last} of {len(lines)}{more}:")
+        for i in range(first, last + 1):
+            print(f"{'>' if i == mark else ' '}{i:5}\t{cut(lines[i - 1])}")
+    else:
+        print("no output")
+    for h in hints:
+        print(h)
+
+
+def hints_running(j, again):
+    r = ref_for(j)
+    return [f"look: job log {r} · answer: job send {r} y · interrupt: job send {r} --keys C-c · stop: job stop {r}",
+            f"keep waiting: {again}"]
+
+
+def hints_ended(j):
+    return [f"run again: job rerun {ref_for(j)}"]
+
+
+def ensure_daemons():
+    backend.ensure_daemon("jobd", os.path.join(HERE, "jobd"))
+    backend.ensure_daemon("job-notify", os.path.join(HERE, "job-notify"))
+
+
+def ensure_window():
+    """One `job top` window for the user, opened when a job starts and none is open."""
+    if os.environ.get("JOB_NO_WINDOW") or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return
+    if core.daemon_running("job-top"):
+        return
+    top = os.path.join(HERE, "job-top")
+    term = os.environ.get("JOB_TERMINAL")
+    if term:
+        argv = shlex.split(term) + [top]
+    elif shutil.which("gnome-terminal"):
+        argv = ["gnome-terminal", "--title=jobs", "--geometry=112x30", "--", top]
+    else:
+        return
+    subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+# ------------------------------------------------------------------ run
+def parse_dep(spec, cwd):
+    m = re.fullmatch(r"(.+?)(?:@([A-Za-z0-9._-]+)|:(ok|fail|any))?", spec)
+    ref, watch, on = m.group(1), m.group(2), m.group(3)
+    j = need(ref)
+    dep = {"job": j["id"], "name": j["name"]}
+    if watch:
+        dep["watch"] = watch
+    else:
+        dep["on"] = on or "ok"
+    return dep
+
+
+def create(name, cmd, cwd, after=(), probe=None, session=None, jid=None):
+    """Write a new job's meta.json and env.json; returns its dir."""
+    if not core.NAME_OK.fullmatch(name):
+        raise core.JobError(f"bad name {name!r}: 1-40 of letters, digits, '.', '_', '-', starting with a letter or digit")
+    if not cmd.strip():
+        raise core.JobError("missing command: job run NAME [--] CMD...")
+    if not os.path.isdir(cwd):
+        raise core.JobError(f"no directory {cwd}")
+    pd = core.project_dir(cwd)
+    jid = jid or core.new_id(name)
+    d = os.path.join(pd, jid)
+    try:
+        os.makedirs(d)
+    except FileExistsError:
+        raise core.JobError(f"a job {jid} exists already") from None
+    fd = os.open(os.path.join(d, "env.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(dict(os.environ), f)
+    meta = {"v": core.V, "id": jid, "name": name, "cmd": cmd, "shell": os.environ.get("SHELL") or "/bin/sh",
+            "cwd": cwd, "created": time.time(), "session": session, "after": list(after), "probe": probe,
+            "by": core.actor(), "kind": progress.kind_of(cmd)}
+    core.write_json(os.path.join(d, "meta.json"), meta)
+    return d
+
+
+def start(d):
+    j = core.load(d)
+    backend.start_window(j["id"], j["name"], j["cwd"], [sys.executable, "-I", JOB_EXEC, d])
+
+
+def cmd_run(a):
+    words = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    cmd = words[0] if len(words) == 1 else shlex.join(words)
+    cwd = os.getcwd()
+    after = [parse_dep(s, cwd) for s in a.after]
+    d = create(a.name, cmd, cwd, after, a.probe, a.session, a.id)
+    j = core.load(d)
+    pd = os.path.dirname(d)
+    if after:
+        core.emit(pd, j, "queued", after=[core.dep_words(x) for x in after])
+        ensure_daemons()
+        print(f"queued {j['name']} ({j['id']}): starts after {', '.join(core.dep_words(x) for x in after)}")
+        return follow(d) if a.follow else 0
+    start(d)
+    core.emit(pd, j, "started", cmd=cmd[:300])
+    ensure_daemons()
+    if not a.no_window:
+        ensure_window()
+    if a.follow:
+        return follow(d)
+    for _ in range(10):                      # a command that fails at once (a typo, a missing file) is reported here
+        time.sleep(0.1)
+        if os.path.exists(os.path.join(d, "exit.json")):
+            j = core.load(d)
+            report(j, f"ended at once: {core.summary(j)}", hints=hints_ended(j))
+            return j["exit"]["code"]
+    j = core.load(d)
+    print(f"started {j['name']} ({j['id']}) · cwd {core.home(cwd)}")
+    print(f"  $ {cmd}")
+    print(f"next: job wait {ref_for(j)}   (in the background: you are woken when it ends, asks for input or stalls)")
+    return 0
+
+
+class Cleaner:
+    """Raw pty bytes -> plain lines; a line redrawn with \\r is emitted at most every `every` seconds."""
+
+    def __init__(self, every=30):
+        self.buf, self.every, self.last = b"", every, 0
+
+    def feed(self, chunk, final=False):
+        self.buf += chunk
+        *done, self.buf = self.buf.split(b"\n")
+        out = [l for l in (core.clean_line(r) for r in done)]
+        if self.buf and (final or time.time() - self.last > self.every):
+            line = core.clean_line(self.buf)
+            if line.strip():
+                out.append(line)
+                self.last = time.time()
+            if final:
+                self.buf = b""
+        return out
+
+
+def follow(d):
+    """Print the job's output as it comes, until it ends; exit with its status. Ctrl-C stops following only."""
+    log, pos, cleaner, raw = os.path.join(d, "out.log"), 0, Cleaner(), sys.stdout.isatty()
+    gone_since = None
+    try:
+        while True:
+            try:
+                with open(log, "rb") as f:
+                    f.seek(pos)
+                    chunk = f.read()
+                    pos = f.tell()
+            except FileNotFoundError:
+                chunk = b""
+            ex = os.path.exists(os.path.join(d, "exit.json"))
+            if chunk or ex:
+                if raw:
+                    sys.stdout.buffer.write(chunk)
+                else:
+                    for line in cleaner.feed(chunk, final=ex):
+                        print(line)
+                sys.stdout.flush()
+            if ex:
+                return core.load(d)["exit"]["code"]
+            if not os.path.isdir(d):
+                print("[job] its files are gone")
+                return core.GONE
+            j = core.load(d)
+            if j["state"] in ("lost", "cancelled"):
+                print(f"[job] {core.summary(j)}")
+                return core.GONE
+            if j["run"] and backend.pane_state(j["run"].get("pane")) is None:
+                gone_since = gone_since or time.time()
+                if time.time() - gone_since > 3:
+                    print("[job] its terminal is gone without an exit record")
+                    return core.GONE
+            time.sleep(0.3)
+    except KeyboardInterrupt:
+        print(f"\n[job] stopped following; it keeps running (job stop {os.path.basename(d)} ends it)", file=sys.stderr)
+        return 130
+
+
+# ------------------------------------------------------------------ wait
+def cmd_wait(a):
+    j = need(a.name)
+    d, pd, me = j["dir"], j["project"], core.actor()
+    try:
+        pattern = re.compile(a.match) if a.match else None
+    except re.error as e:
+        raise core.JobError(f"bad -m pattern: {e}")
+    again = "job " + " ".join(shlex.quote(x) for x in sys.argv[1:])
+    if j["state"] in core.ENDED:                         # nothing to wait for
+        return finish_ended(a, j, pattern, again)
+    wname = f"wait-{os.getpid()}"
+    wpath = os.path.join(d, "watch", wname + ".json")
+    os.makedirs(os.path.dirname(wpath), exist_ok=True)
+    prune_watches(d)
+    watch = {"match": a.match, "after": a.after, "idle": a.idle, "timeout": a.timeout, "owner": me,
+             "pid": os.getpid(), "action": "wake", "created": time.time(), "by": me}
+    core.write_json(wpath, watch)
+    reader = core.EventReader(core.events_path(pd), at_end=True)
+    core.emit(pd, j, "watch-add", me, watch=wname, words=core.watch_words(dict(watch, name=wname)))
+    ensure_daemons()
+    start, checked = time.time(), 0
+    try:
+        while True:
+            for ev in reader.read():
+                if ev.get("job") != j["id"]:
+                    continue
+                act, det = ev.get("action"), ev.get("detail") or {}
+                if act == "ended":
+                    return finish_ended(a, core.load(d), pattern, again)
+                if act == "watch-fired" and det.get("watch") == wname:
+                    j = core.load(d)
+                    if det.get("reason") == "match":
+                        return out(a, j, f"matched /{a.match}/ at line {det['line']}; {core.summary(j)}", 0,
+                                   mark=det["line"], hints=[f"next match: job wait {ref_for(j)} -m "
+                                                            f"{shlex.quote(a.match)} -a {det['line']}"] +
+                                   hints_running(j, again))
+                    return out(a, core.load(d), f"no new output for {core.dur(det.get('quiet'))}; {core.summary(j)}",
+                               core.TIMEOUT, hints=hints_running(j, again))
+                if act in ("asking", "stalled"):
+                    j = core.load(d)
+                    what = f"asks for input: {det.get('text', '')}" if act == "asking" else \
+                        f"stalled: no output, CPU, disk or network for {core.dur(det.get('quiet'))}"
+                    return out(a, j, what, core.TIMEOUT, hints=hints_running(j, again))
+                if act in ("lost", "cancelled"):
+                    j = core.load(d)
+                    return out(a, j, f"{act}: {det.get('error', '')}", core.GONE)
+                others = ev.get("actor") not in (me, "system")
+                if others and (act in ("pause", "resume", "stop", "send") or
+                               (act in ("watch-edit", "watch-rm") and det.get("watch") == wname)):
+                    j = core.load(d)
+                    did = {"pause": "paused it", "resume": "resumed it", "stop": "stopped it", "send": "typed into it",
+                           "watch-edit": "edited this wait's watch", "watch-rm": "removed this wait's watch"}[act]
+                    said = f" ({det['change']})" if det.get("change") else \
+                        f": {det.get('text') or det.get('keys')!r}" if act == "send" else ""
+                    return out(a, j, f"the {ev['actor']} {did}{said}; now {core.summary(j)}", core.INTERRUPTED,
+                               hints=hints_running(j, again))
+            now = time.time()
+            if a.timeout and now - start >= a.timeout:
+                j = core.load(d)
+                return out(a, j, f"waited {core.dur(a.timeout)}; {core.summary(j)}", core.TIMEOUT,
+                           hints=hints_running(j, again))
+            if now - checked > 2:
+                checked = now
+                if not os.path.isdir(d):
+                    print(f"{j['name']}: gone. Its files were deleted.")
+                    return core.GONE
+                if not os.path.exists(wpath):
+                    j = core.load(d)
+                    return out(a, j, f"the watch was removed; {core.summary(j)}", core.INTERRUPTED,
+                               hints=hints_running(j, again))
+                jj = core.load(d)
+                if jj["state"] in core.ENDED:            # the event can be missed if the file rotated twice
+                    return finish_ended(a, jj, pattern, again)
+                ensure_daemons()                         # restarts jobd if it died
+            time.sleep(POLL)
+    finally:
+        try:
+            os.remove(wpath)
+        except FileNotFoundError:
+            pass
+
+
+def finish_ended(a, j, pattern, again):
+    if j["state"] in ("lost", "cancelled"):
+        return out(a, j, core.summary(j), core.GONE)
+    if pattern:                                          # a match in the final output still counts as a match
+        lines = core.log_lines(j["dir"])
+        for i in range(a.after, len(lines)):
+            if pattern.search(lines[i]):
+                return out(a, j, f"matched /{a.match}/ at line {i + 1}; since then: {core.summary(j)}", 0, mark=i + 1,
+                           hints=hints_ended(j))
+    return out(a, j, core.summary(j), j["exit"]["code"], hints=hints_ended(j))
+
+
+def out(a, j, event, status, mark=None, hints=()):
+    if a.json:
+        print(json.dumps({"event": event, "status": status, "id": j["id"], "name": j["name"], "state": j["state"],
+                          "line": mark, "exit": j.get("exit"), "progress": j["status"].get("progress")},
+                         ensure_ascii=False))
+    else:
+        report(j, event, a.n, mark, hints)
+    return status
+
+
+def prune_watches(d):
+    """Watches of `job wait` processes that died without cleaning up (killed with SIGKILL)."""
+    for w in core.watches(d):
+        if w.get("pid") and not core.pid_alive(w["pid"]):
+            try:
+                os.remove(os.path.join(d, "watch", w["name"] + ".json"))
+            except FileNotFoundError:
+                pass
+
+
+# ------------------------------------------------------------------ look
+def cmd_ls(a):
+    here = core.project_dir(os.getcwd())
+    js = core.jobs(None if a.all else here)
+    if a.json:
+        print(json.dumps(js, ensure_ascii=False, indent=1, default=str))
+        return 0
+    if not js:
+        others = [j for j in core.jobs(None) if j["state"] in core.LIVE]
+        print("no jobs here" + (f"; {len(others)} live in other projects (job ls --all)" if others else ""))
+    now = time.time()
+    for j in js:
+        where = f" · {core.home(j['cwd'])}" if a.all else ""
+        print(f"{core.glyph(j)} {j['name']}  {core.summary(j, now)}  [{j['id']}]{where}")
+        if j["state"] == "failed" and j["exit"].get("error"):
+            print(f"    > {j['exit']['error'][:160]}")
+        elif j["state"] in ("running", "paused"):
+            last = core.last_line(j)
+            if last:
+                print(f"    > {last[:160]}")
+        for w in core.watches(j["dir"]):
+            if core.watch_live(w) and j["state"] in core.LIVE:
+                print(f"    watch {core.watch_words(w)}")
+    errs = core.recent_errors(now - 3600)
+    if errs:
+        print(f"! {len(errs)} error(s) in the last hour, see {core.home(core.ERRORS)}; last: {errs[-1][20:160]}")
+    return 0
+
+
+def cmd_log(a):
+    j = need(a.name)
+    if a.follow:
+        return follow(j["dir"])
+    lines = core.log_lines(j["dir"])
+    while lines and not lines[-1].strip():
+        lines.pop()
+    first, last = span(len(lines), a.n)
+    print(f"{j['name']} ({j['id']}, {core.summary(j)}): " + (f"lines {first}-{last} of {len(lines)}" if lines else "no output"),
+          file=sys.stderr)
+    for i in range(first, last + 1):
+        print(f"{i:6}\t{cut(lines[i - 1])}")
+    return 0
+
+
+def cmd_attach(a):
+    j = need(a.name)
+    pane = (j.get("run") or {}).get("pane")
+    if not backend.pane_state(pane):
+        raise core.JobError(f"{j['name']} has no terminal any more; job log {ref_for(j)} shows its output")
+    if not sys.stdin.isatty():
+        raise core.JobError("attach needs a terminal; use job log -f to follow the output")
+    return backend.attach(pane)
+
+
+# ------------------------------------------------------------------ act
+def live(j, verb):
+    if j["state"] not in ("running", "paused"):
+        raise core.JobError(f"cannot {verb} {j['name']}: it is {j['state']}")
+    return j
+
+
+def cmd_send(a):
+    j = live(need(a.name), "send to")
+    pane = j["run"].get("pane")
+    if a.keys:
+        backend.send_raw(pane, a.text)
+        core.emit(j["project"], j, "send", keys=" ".join(a.text)[:80])
+    else:
+        text = " ".join(a.text)
+        backend.send_keys(pane, text, enter=not a.no_enter)
+        core.emit(j["project"], j, "send", text=text[:80])
+    return 0
+
+
+def cmd_control(a):
+    j = need(a.name)
+    if a.sub == "stop" and j["state"] == "queued":
+        raise core.JobError(f"{j['name']} is queued; it has not started. Remove it with: job cancel {ref_for(j)}")
+    live(j, a.sub)
+    if a.sub == "pause":
+        backend.pause(j)
+    elif a.sub == "resume":
+        backend.resume(j)
+    else:
+        core.write_json(os.path.join(j["dir"], "stop.json"), {"by": core.actor(), "t": time.time()})
+        core.emit(j["project"], j, "stop")
+        backend.stop(j, grace=a.grace)
+        return 0
+    core.emit(j["project"], j, a.sub)
+    return 0
+
+
+def cmd_cancel(a):
+    j = need(a.name)
+    if j["state"] != "queued":
+        raise core.JobError(f"{j['name']} is {j['state']}, not queued; job stop ends a running job")
+    core.write_json(os.path.join(j["dir"], "stop.json"), {"by": core.actor(), "t": time.time(), "cancel": True})
+    core.emit(j["project"], j, "cancel")
+    return 0
+
+
+def cmd_rerun(a):
+    j = need(a.name)
+    if j["state"] in core.LIVE:
+        raise core.JobError(f"{j['name']} is {j['state']}; stop it first")
+    words = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    cmd = (words[0] if len(words) == 1 else shlex.join(words)) if words else j["cmd"]
+    os.chdir(j["cwd"])
+    return cmd_run(argparse.Namespace(name=j["name"], cmd=[cmd], after=[], probe=j.get("probe"), session=j.get("session"),
+                                      id=None, follow=a.follow, no_window=False))
+
+
+# ------------------------------------------------------------------ watches
+def watch_fields(a):
+    w = {}
+    if a.match is not None:
+        try:
+            re.compile(a.match)
+        except re.error as e:
+            raise core.JobError(f"bad -m pattern: {e}")
+        w["match"] = a.match or None
+    if a.after is not None:
+        w["after"] = a.after
+    if a.idle is not None:
+        w["idle"] = a.idle or None
+    return w
+
+
+def check_watch(w):
+    if w.get("match"):
+        try:
+            re.compile(w["match"])
+        except re.error as e:
+            raise core.JobError(f"bad match pattern: {e}")
+    for k in ("after", "idle", "timeout"):
+        if w.get(k) is not None and not isinstance(w[k], (int, float)):
+            raise core.JobError(f"{k} must be a number")
+    if w.get("action", "wake") not in ("wake", "notify", "stop"):
+        raise core.JobError("action is one of wake, notify, stop")
+    if not (w.get("match") or w.get("idle")) and w.get("action", "wake") != "wake":
+        raise core.JobError("a watch needs -m or -i")
+
+
+def cmd_watch(a):
+    j = need(a.name)
+    d, wd = j["dir"], os.path.join(j["dir"], "watch")
+    prune_watches(d)
+    ws = {w["name"]: w for w in core.watches(d)}
+    if a.op == "ls":
+        fired = j["status"].get("watches_fired", {})
+        if not ws:
+            print(f"{j['name']}: no watches")
+        for w in ws.values():
+            f = fired.get(w["name"])
+            print(core.watch_words(w) + (f"  · fired {core.dur(time.time() - f['t'])} ago ({f['reason']})" if f else ""))
+        return 0
+    if a.op == "add":
+        if not a.watch or not core.NAME_OK.fullmatch(a.watch) or a.watch.startswith("wait-"):
+            raise core.JobError("give the watch a name: letters, digits, . _ - (not starting with wait-)")
+        if a.watch in ws:
+            raise core.JobError(f"{j['name']} already has a watch {a.watch}; job watch edit changes it")
+        w = dict(watch_fields(a), owner=core.actor(), action=a.action or "notify", created=time.time(), by=core.actor())
+        check_watch(w)
+        os.makedirs(wd, exist_ok=True)
+        core.write_json(os.path.join(wd, a.watch + ".json"), w)
+        core.emit(j["project"], j, "watch-add", watch=a.watch, words=core.watch_words(dict(w, name=a.watch)))
+        print(core.watch_words(dict(w, name=a.watch)))
+        ensure_daemons()
+        return 0
+    name = a.watch or (next(iter(ws)) if len(ws) == 1 else None)
+    if name not in ws:
+        raise core.JobError(f"which watch? {j['name']} has: {', '.join(ws) or 'none'}")
+    old = {k: v for k, v in ws[name].items() if k != "name"}
+    path = os.path.join(wd, name + ".json")
+    if a.op == "rm":
+        os.remove(path)
+        core.emit(j["project"], j, "watch-rm", watch=name, change=f"removed {core.watch_words(ws[name])}")
+        return 0
+    fields = watch_fields(a)
+    if a.action:
+        fields["action"] = a.action
+    new = dict(old, **fields) if fields else edit_in_editor(old)
+    new["by"] = core.actor()
+    check_watch(new)
+    if not os.path.exists(path):
+        raise core.JobError(f"watch {name} went away meanwhile")
+    core.write_json(path, new)
+    change = ", ".join(f"{k} {old.get(k)!r}→{new.get(k)!r}" for k in sorted(set(old) | set(new))
+                       if k not in ("by", "created") and old.get(k) != new.get(k)) or "nothing"
+    core.emit(j["project"], j, "watch-edit", watch=name, change=change)
+    print(f"{core.watch_words(dict(new, name=name))}  ({change})")
+    return 0
+
+
+def edit_in_editor(w):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise core.JobError("no options and no terminal for an editor: give -m, -a, -i or --action")
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(w, f, indent=2)
+        path = f.name
+    try:
+        if subprocess.call(shlex.split(editor) + [path]):
+            raise core.JobError("editor failed; nothing changed")
+        try:
+            return json.load(open(path))
+        except ValueError as e:
+            raise core.JobError(f"not valid JSON, nothing changed: {e}")
+    finally:
+        os.unlink(path)
+
+
+# ------------------------------------------------------------------ main
+def cmd_help(a):
+    if a.topic:
+        if a.topic not in HELP:
+            raise core.JobError(f"no help topic {a.topic}; topics: {', '.join(HELP)}")
+        print(HELP[a.topic])
+    else:
+        print(__doc__.strip())
+    return 0
+
+
+def parser():
+    ap = argparse.ArgumentParser(prog="job", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="sub", required=True, metavar="COMMAND")
+    r = sub.add_parser("run", help="start a command in a new terminal")
+    r.add_argument("-f", "--follow", action="store_true", help="print the output until it ends; exit with its status")
+    r.add_argument("--after", action="append", default=[], metavar="JOB[:ok|:fail|:any|@WATCH]", help="queue (job help after)")
+    r.add_argument("--probe", help="a program that reads the output and reports progress (job help probe)")
+    r.add_argument("--no-window", action="store_true", help="don't open the job top window")
+    r.add_argument("--session", help=argparse.SUPPRESS)
+    r.add_argument("--id", help=argparse.SUPPRESS)
+    r.add_argument("name", metavar="NAME")
+    r.add_argument("cmd", nargs=argparse.REMAINDER, metavar="CMD")
+    w = sub.add_parser("wait", help="block until the job needs you (job help wait)",
+                       epilog=core.EXIT_TABLE, formatter_class=argparse.RawDescriptionHelpFormatter)
+    w.add_argument("name", metavar="NAME")
+    w.add_argument("-m", dest="match", metavar="REGEX", help="return when an output line matches")
+    w.add_argument("-a", dest="after", type=int, default=0, metavar="LINE", help="-m looks after this line (default 0)")
+    w.add_argument("-i", dest="idle", type=float, metavar="SEC", help="return after SEC seconds without new output")
+    w.add_argument("-t", dest="timeout", type=float, metavar="SEC", help="return after SEC seconds")
+    w.add_argument("-n", type=int, default=TAIL, metavar="N", help=f"lines of output in the report (default {TAIL}, 0 = all)")
+    w.add_argument("--json", action="store_true", help="one JSON object instead of the report")
+    ls = sub.add_parser("ls", help="jobs of this project")
+    ls.add_argument("--all", action="store_true", help="every project")
+    ls.add_argument("--json", action="store_true")
+    lg = sub.add_parser("log", help="output numbered like cat -n")
+    lg.add_argument("name", metavar="NAME")
+    lg.add_argument("-n", type=int, default=50, metavar="N", help="last N lines (default 50, 0 = all)")
+    lg.add_argument("-f", "--follow", action="store_true")
+    sd = sub.add_parser("send", help="type into the job's terminal")
+    sd.add_argument("name", metavar="NAME")
+    sd.add_argument("text", nargs="+", metavar="TEXT")
+    sd.add_argument("--keys", action="store_true", help="TEXT are tmux key names, e.g. C-c, Up, Enter")
+    sd.add_argument("--no-enter", action="store_true", help="don't press Enter after TEXT")
+    for verb in ("stop", "pause", "resume"):
+        c = sub.add_parser(verb, help=f"{verb} the job")
+        c.add_argument("name", metavar="NAME")
+        if verb == "stop":
+            c.add_argument("--grace", type=float, default=10, metavar="SEC", help="SIGKILL after SEC (default 10)")
+    sub.add_parser("cancel", help="remove a queued job").add_argument("name", metavar="NAME")
+    rr = sub.add_parser("rerun", help="run an ended job again")
+    rr.add_argument("-f", "--follow", action="store_true")
+    rr.add_argument("name", metavar="NAME")
+    rr.add_argument("cmd", nargs=argparse.REMAINDER, metavar="CMD")
+    sub.add_parser("attach", help="open the job's terminal").add_argument("name", metavar="NAME")
+    wt = sub.add_parser("watch", help="conditions on a job (job help watch)")
+    wt.add_argument("op", choices=["ls", "add", "edit", "rm"])
+    wt.add_argument("name", metavar="NAME")
+    wt.add_argument("watch", nargs="?", metavar="WATCH")
+    wt.add_argument("-m", dest="match", metavar="REGEX")
+    wt.add_argument("-a", dest="after", type=int, metavar="LINE")
+    wt.add_argument("-i", dest="idle", type=float, metavar="SEC")
+    wt.add_argument("--action", choices=["notify", "stop", "wake"])
+    sub.add_parser("help", help="help on a topic").add_argument("topic", nargs="?")
+    return ap
+
+
+def main():
+    a = parser().parse_args()
+    handler = {"run": cmd_run, "wait": cmd_wait, "ls": cmd_ls, "log": cmd_log, "send": cmd_send, "stop": cmd_control,
+               "pause": cmd_control, "resume": cmd_control, "cancel": cmd_cancel, "rerun": cmd_rerun,
+               "attach": cmd_attach, "watch": cmd_watch, "help": cmd_help}[a.sub]
+    try:
+        code = handler(a)
+    except core.JobError as e:
+        print(f"job {a.sub}: {e}", file=sys.stderr)
+        code = 1
+    except BrokenPipeError:
+        code = 0
+    sys.exit(code or 0)
+
+
+if __name__ == "__main__":
+    main()

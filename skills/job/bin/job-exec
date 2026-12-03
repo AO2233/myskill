@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""job-exec DIR: runs inside the job's tmux pane. Not for direct use.
+
+Copies the pane to out.log, runs the command (in its own systemd scope when there is systemd), and records how it
+ended. Writes run.json and exit.json, and nothing else; appends `ended` to the project's events.
+"""
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import backend  # noqa: E402
+import jobcore as core  # noqa: E402
+
+ERROR_LINE = re.compile(r"error|fail|exception|traceback|killed|denied|not found|no such", re.I)
+
+
+def main():
+    d = sys.argv[1]
+    meta = core.read_json(os.path.join(d, "meta.json"))
+    env_path = os.path.join(d, "env.json")
+    env = core.read_json(env_path) or dict(os.environ)
+    try:
+        os.remove(env_path)
+    except FileNotFoundError:
+        pass
+    for k in ("TERM", "TMUX", "TMUX_PANE"):             # the pane's terminal, not the caller's
+        if k in os.environ:
+            env[k] = os.environ[k]
+    for k in ("COLUMNS", "LINES"):
+        env.pop(k, None)
+    env.update(PAGER="cat", GIT_PAGER="cat", SYSTEMD_PAGER="cat", MANPAGER="cat",   # a pager would wait forever
+               JOB_ID=meta["id"], JOB_NAME=meta["name"])
+    log = os.path.join(d, "out.log")
+    pane = os.environ.get("TMUX_PANE")
+    if pane:
+        backend.pipe_to(pane, log)
+    argv = backend.wrap(meta["id"], meta["name"], [meta["shell"], "-c", meta["cmd"]])
+    started = time.time()
+    core.write_json(os.path.join(d, "run.json"), {
+        "pane": pane, "pid": os.getpid(), "pgid": os.getpgrp(), "started": started,
+        "unit": backend.unit(meta["id"]) if argv[0] == "systemd-run" else None})
+    for sig in (signal.SIGINT, signal.SIGTERM):          # a handler, not SIG_IGN: the child gets defaults
+        signal.signal(sig, lambda *_: None)
+    signal.signal(signal.SIGHUP, hangup)
+    try:
+        code = subprocess.call(argv, env=env, cwd=meta["cwd"])
+    except OSError as e:
+        say(f"job: cannot run: {e}")
+        code = 127
+    sig = -code if code < 0 else 0
+    code = 128 + sig if sig else code
+    ended = time.time()
+    stop = core.read_json(os.path.join(d, "stop.json"))
+    took = core.dur(ended - started)
+    say(f"\n[job] {'stopped by ' + stop['by'] if stop else 'ended'}: {core.exit_words({'code': code, 'signal': sig})}")
+    _settle(log)                                         # readers that see exit.json must see all of the output
+    lines = [l for l in core.log_tail(d)[-60:] if l.strip() and not l.startswith("[job] ")]
+    err = "" if code == 0 else next((l.strip() for l in reversed(lines) if ERROR_LINE.search(l)), lines[-1] if lines else "")
+    core.write_json(os.path.join(d, "exit.json"), {"code": code, "signal": sig, "ended": ended,
+                                                   "by": stop["by"] if stop else None, "error": err[:300]})
+    core.emit(os.path.dirname(d), meta, "ended", "system", code=code, signal=sig, by=stop["by"] if stop else None,
+              error=err[:300], took=took)
+    sys.exit(code)
+
+
+_hung_up = False
+
+
+def hangup(*_):
+    """The terminal closed (pane killed, tmux stopped). The kernel told only us, the session leader; like a shell,
+    pass it on to the job, so closing its terminal ends it. Our own handler sees it once more and ignores it."""
+    global _hung_up
+    if not _hung_up:
+        _hung_up = True
+        os.killpg(os.getpgrp(), signal.SIGHUP)
+
+
+def say(text):
+    """Print to the pane; a closed terminal (pane killed, tmux gone) must not stop us recording the end."""
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass
+
+
+def _settle(log, quiet=0.15, limit=2.0):
+    """Wait until pipe-pane has copied everything: the log stops growing."""
+    end, last = time.time() + limit, -1
+    while time.time() < end:
+        try:
+            size = os.path.getsize(log)
+        except FileNotFoundError:
+            size = 0
+        if size == last:
+            return
+        last = size
+        time.sleep(quiet)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException as e:                         # the pane shows the traceback; jobd marks the job lost
+        core.log_error("job-exec " + " ".join(sys.argv[1:]), e)
+        raise
