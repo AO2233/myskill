@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""job-notify: desktop notifications from the events of every project. Started on demand by `job`; one instance.
+
+Notifies: a job done or failed (not one someone stopped), asking for input, stalled, lost, cancelled, and a watch
+with action notify firing. Reads only. Exits after JOB_DAEMON_IDLE seconds (default 600) with no live job.
+"""
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
+import backend  # noqa: E402
+import jobcore as core  # noqa: E402
+
+POLL = float(os.environ.get("JOB_POLL", 2))
+IDLE_EXIT = float(os.environ.get("JOB_DAEMON_IDLE", 600))
+
+
+def message(ev):
+    """(title, body) for an event worth a notification, else None."""
+    act, d, name = ev.get("action"), ev.get("detail") or {}, ev.get("name") or ev.get("job")
+    if act == "ended":
+        if d.get("by"):
+            return None
+        if d.get("code") == 0:
+            return f"✓ {name} done", f"took {d.get('took', '?')}"
+        return f"✗ {name} failed ({core.exit_words(d)})", f"{d.get('error', '')}\ntook {d.get('took', '?')}"
+    if act == "asking":
+        return f"? {name} needs input", f"{d.get('text', '')}\nanswer: job top → enter, or job send {name} TEXT"
+    if act == "stalled":
+        return f"! {name} stalled", f"nothing moved for {core.dur(d.get('quiet'))}\n{d.get('last', '')}"
+    if act in ("lost", "cancelled"):
+        return f"∅ {name} {act}", d.get("error", "")
+    if act == "watch-fired" and d.get("do") == "notify":
+        return f"◆ {name}: {d.get('watch')}", d.get("text") or f"no new output for {core.dur(d.get('quiet'))}"
+    return None
+
+
+def main():
+    lock = core.hold_lock("job-notify")
+    if not lock:
+        return 0
+    readers, idle_since, failed = {}, time.time(), False
+    for pd in core.project_dirs():                       # what happened before we started is old news
+        readers[pd] = core.EventReader(core.events_path(pd), at_end=True)
+    stamp = core.code_stamp(os.path.realpath(__file__))
+    while True:
+        if core.code_stamp(os.path.realpath(__file__)) != stamp:
+            return 0
+        try:
+            for pd in core.project_dirs():
+                if pd not in readers:                    # a project that appeared since: all of it is new
+                    readers[pd] = core.EventReader(core.events_path(pd), at_end=False)
+                for ev in readers[pd].read():
+                    m = message(ev)
+                    if m and not backend.notify(*m) and not failed:
+                        failed = True
+                        core.log_error("job-notify", RuntimeError("cannot send notifications (gdbus missing or no bus)"))
+            if any(j["state"] in core.LIVE for j in core.jobs(None)):
+                idle_since = time.time()
+            elif time.time() - idle_since > IDLE_EXIT:
+                return 0
+        except Exception as e:
+            core.log_error("job-notify", e)
+        time.sleep(POLL)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

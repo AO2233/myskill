@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""jobd: works out what every job is doing, and acts on it. Started on demand by `job`; one instance (a lock).
+
+The only writer of status.json (progress, rate, ETA, metrics, asking, stalled, paused, watches fired, lost /
+cancelled). Evaluates watches, starts queued jobs whose dependencies hold, closes terminals of jobs ended a day ago
+and deletes jobs ended a week ago. Appends asking / stalled / lost / cancelled / started / watch-fired events.
+Exits after JOB_DAEMON_IDLE seconds (default 600) with no live job and no standing watch.
+"""
+import collections
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
+import backend  # noqa: E402
+import jobcore as core  # noqa: E402
+import progress  # noqa: E402
+
+POLL = float(os.environ.get("JOB_POLL", 2))
+STALL = float(os.environ.get("JOB_STALL", 180))
+ASK_QUIET = 5
+IDLE_EXIT = float(os.environ.get("JOB_DAEMON_IDLE", 600))
+JOB_EXEC = os.path.join(HERE, "job-exec")
+PROBES = os.path.expanduser("~/.config/job")
+DIRECTIVE_FRESH = 120          # a progress the program reported beats the heuristics for this long
+
+
+class Track:
+    """What jobd remembers about one running job between ticks."""
+
+    def __init__(self, j):
+        self.pos, self.partial, self.nlines = 0, b"", 0
+        self.tail = collections.deque(maxlen=200)
+        self.out_at = self.active_at = (j.get("run") or {}).get("started") or time.time()
+        self.tracker = progress.Tracker()
+        self.facts = {"metrics": {}, "urls": [], "artifacts": []}
+        self.reported = None                  # (time, sample) of the last `::job progress`
+        self.counters = None
+        self.watch = {}                       # name -> {"mtime", "scanned", "fired"}
+        self.flags = {"asking": None, "stalled": False}
+        self.probe = None
+        self.probe_error = None
+        self.written = None
+
+
+class Daemon:
+    def __init__(self):
+        self.tracks, self.started, self.closed = {}, set(), set()
+        self.idle_since = time.time()
+
+    # -------------------------------------------------------------- loop
+    def tick(self):
+        now, live, standing = time.time(), False, False
+        dirs = core.all_job_dirs()
+        by_id = {os.path.basename(d): d for d in dirs}
+        rx = None
+        for d in dirs:
+            try:
+                j = core.load(d)
+                if j["state"] == "broken":
+                    continue
+                if j["state"] in core.ENDED:
+                    self.ended(j, now)
+                    continue
+                live = True
+                if j["state"] == "queued":
+                    self.schedule(j, by_id)
+                elif j["state"] == "starting":
+                    if now - j["created"] > 30 and not backend.window_exists(j["id"]):
+                        self.finish(j, "lost", "it never started (its terminal is gone)")
+                else:
+                    if rx is None:
+                        rx = backend.socket_rx()
+                    self.observe(j, now, rx)
+                standing = standing or any(core.watch_live(w) for w in core.watches(d))
+            except Exception as e:                  # one job's trouble must not stop the others
+                core.log_error(f"jobd {os.path.basename(d)}", e)
+        for jid in list(self.tracks):
+            if jid not in by_id:
+                self.drop(jid)
+        if live or standing:
+            self.idle_since = now
+        return now - self.idle_since < IDLE_EXIT
+
+    def drop(self, jid):
+        t = self.tracks.pop(jid, None)
+        if t and t.probe:
+            t.probe.kill()
+
+    # -------------------------------------------------------------- ended jobs
+    def ended(self, j, now):
+        if j["id"] in self.tracks:
+            t = self.tracks[j["id"]]
+            self.read(j, t, now)                     # the last output: watches that match it still fire
+            self.eval_watches(j, t, now, final=True)
+            self.write_status(j, t, now, state=j["state"])
+            self.drop(j["id"])
+        ended = j.get("ended")
+        if not ended:
+            return
+        if now - ended > core.RECENT and j["id"] not in self.closed:
+            backend.kill_window(j["id"])
+            self.closed.add(j["id"])
+        if now - ended > core.PRUNE:
+            shutil.rmtree(j["dir"], ignore_errors=True)
+
+    def finish(self, j, state, why):
+        """Mark a job that cannot end by itself: lost (no exit record) or cancelled (dependency can't hold)."""
+        st = dict(j["status"], state=state, error=why, ended=time.time())
+        core.write_json(os.path.join(j["dir"], "status.json"), st)
+        core.emit(j["project"], j, state, "system", error=why)
+        self.drop(j["id"])
+
+    # -------------------------------------------------------------- queue
+    def schedule(self, j, by_id):
+        for dep in j.get("after") or []:
+            dd = by_id.get(dep["job"])
+            if not dd:
+                return self.finish(j, "cancelled", f"{core.dep_words(dep)}: that job is gone")
+            dj = core.load(dd)
+            s = dj["state"]
+            if dep.get("watch"):
+                if dep["watch"] in dj["status"].get("watches_fired", {}):
+                    continue
+                if s in core.ENDED:
+                    return self.finish(j, "cancelled", f"{core.dep_words(dep)}: it ended ({s}) without the watch firing")
+                return
+            if s not in core.ENDED:
+                return
+            code = (dj.get("exit") or {}).get("code")
+            ok = {"ok": s == "done", "fail": s in ("failed", "lost") or (s == "stopped" and code != 0),
+                  "any": s != "cancelled"}[dep["on"]]
+            if not ok:
+                return self.finish(j, "cancelled", f"{core.dep_words(dep)} does not hold: it ended {s}")
+        if j["id"] in self.started or backend.window_exists(j["id"]):
+            return
+        self.started.add(j["id"])
+        backend.start_window(j["id"], j["name"], j["cwd"], [sys.executable, "-I", JOB_EXEC, j["dir"]])
+        core.emit(j["project"], j, "started", "system", cmd=j["cmd"][:300])
+
+    # -------------------------------------------------------------- running jobs
+    def observe(self, j, now, rx):
+        t = self.tracks.get(j["id"])
+        if t is None:
+            t = self.tracks[j["id"]] = Track(j)
+            self.start_probe(j, t)
+        self.read(j, t, now)
+        if self.lost(j, t, now):
+            return
+        ps = backend.pids(j)
+        counters = {"log": t.pos, "io": backend.io_bytes(ps), "rx": sum(rx.get(p, 0) for p in ps),
+                    "cpu": backend.cpu_seconds(ps)}
+        if t.counters is not None:
+            busy = counters["cpu"] - t.counters["cpu"] > 0.02 * POLL
+            if busy or any(counters[k] > t.counters[k] for k in ("log", "io", "rx")):
+                t.active_at = now
+        t.counters = counters
+        paused = backend.paused(j, ps)
+        visible = self.last_visible(t)
+        quiet = now - max(t.active_at, t.out_at)
+        asking = None
+        if not paused and visible and progress.PROMPT.search(visible) and quiet > ASK_QUIET:
+            asking = visible[-200:]
+        if t.facts.get("asking") and t.facts.get("asking_at", 0) >= t.out_at - 1:
+            asking = t.facts["asking"]
+        prompt = bool(visible and progress.PROMPT.search(visible))    # waiting at a prompt is asking, not stalled
+        stalled = (not paused and not asking and not prompt and j.get("kind") != "serve" and now - t.active_at > STALL
+                   and now - (j.get("started") or now) > STALL)
+        if asking and asking != t.flags["asking"]:
+            core.emit(j["project"], j, "asking", "system", text=asking)
+        if stalled and not t.flags["stalled"]:
+            core.emit(j["project"], j, "stalled", "system", quiet=round(now - t.active_at), last=visible[-200:])
+        t.flags.update(asking=asking, stalled=stalled)
+        self.eval_watches(j, t, now)
+        self.write_status(j, t, now, state="paused" if paused else "running", asking=asking, stalled=stalled)
+
+    def lost(self, j, t, now):
+        """No exit record and job-exec, which writes it, is gone: the end will never be recorded."""
+        run = j.get("run") or {}
+        if core.pid_alive(run.get("pid") or 0) or os.path.exists(os.path.join(j["dir"], "exit.json")):
+            return False
+        ps = backend.pane_state(run.get("pane"))
+        self.finish(j, "lost", "its recorder (job-exec) died without an exit record" +
+                    ("" if ps == "alive" else "; its terminal is gone" if ps is None else "; its terminal ended"))
+        return True
+
+    def read(self, j, t, now):
+        """New output since the last tick: count lines, take facts, feed the probe."""
+        try:
+            with open(os.path.join(j["dir"], "out.log"), "rb") as f:
+                f.seek(t.pos)
+                data = f.read(64 << 20)
+                t.pos = f.tell()
+        except FileNotFoundError:
+            data = b""
+        if data:
+            t.out_at = now
+            *done, t.partial = (t.partial + data).split(b"\n")
+            for raw in done:
+                t.nlines += 1
+                line = progress_line = core.clean_line(raw)
+                t.tail.append((t.nlines, line))
+                self.fact(t, progress_line, now)
+                self.feed_probe(t, line)
+        self.read_probe(t, now)
+
+    def fact(self, t, line, now):
+        dv = progress.parse_directive(line)
+        if not dv:
+            return
+        key, val = dv
+        f = t.facts
+        if key == "progress":
+            t.reported = (now, val)
+        elif key == "metric":
+            hist = f["metrics"].setdefault(val[0], [])
+            hist.append([round(now, 1), val[1]])
+            del hist[:-120]
+        elif key in ("url", "artifact"):
+            lst = f[key + "s"]
+            if val not in lst:
+                lst.append(val)
+                del lst[:-10]
+        elif key == "asking":
+            f["asking"], f["asking_at"] = val, now
+        else:
+            f[key] = val
+            f[key + "_at"] = now
+
+    def last_visible(self, t):
+        if t.partial.strip():
+            line = core.clean_line(t.partial)
+            if line.strip():
+                return line
+        for _, line in reversed(t.tail):
+            if line.strip():
+                return line
+        return ""
+
+    def sample(self, t, now):
+        if t.reported and now - t.reported[0] < DIRECTIVE_FRESH:
+            s = dict(t.reported[1], eta=None)
+        else:
+            lines = [l for _, l in t.tail]
+            if t.partial:
+                lines.append(core.clean_line(t.partial))
+            s = progress.parse_heuristic(lines)
+        if not s:
+            return None, None, None
+        t.tracker.add(s, now)
+        f = t.facts
+        eta = f["eta"] if f.get("eta") is not None and now - f.get("eta_at", 0) < DIRECTIVE_FRESH else \
+            s.get("eta") if s.get("eta") is not None else t.tracker.eta(s)
+        rate = f["rate"] if f.get("rate") is not None and now - f.get("rate_at", 0) < DIRECTIVE_FRESH else t.tracker.rate()
+        frac = min(1.0, s["done"] / s["total"]) if s["total"] else None
+        return {"frac": frac, "done": s["done"], "total": s["total"], "unit": s["unit"],
+                "detail": progress.detail(s)}, eta, rate
+
+    # -------------------------------------------------------------- probes
+    def start_probe(self, j, t):
+        path = self.probe_for(j)
+        if not path:
+            return
+        try:
+            t.probe = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       cwd=j["cwd"])
+            os.set_blocking(t.probe.stdout.fileno(), False)
+            t.probe_buf = b""
+        except OSError as e:
+            t.probe_error = f"probe {path}: {e}"
+
+    def probe_for(self, j):
+        name = j.get("probe")
+        if not name:
+            rules_dir = os.path.join(PROBES, "probes.d")
+            for n in sorted(os.listdir(rules_dir)) if os.path.isdir(rules_dir) else []:
+                try:
+                    rule = core.read_json(os.path.join(rules_dir, n)) or {}
+                    if rule.get("match") and re.search(rule["match"], j["cmd"]):
+                        name = rule["probe"]
+                        break
+                except (core.Broken, re.error) as e:
+                    core.log_error(f"jobd probes.d/{n}", e)
+        if not name:
+            return None
+        return name if "/" in name else os.path.join(PROBES, "probes", name)
+
+    def feed_probe(self, t, line):
+        if not t.probe or t.probe_error:
+            return
+        try:
+            t.probe.stdin.write((line + "\n").encode())
+            t.probe.stdin.flush()
+        except OSError as e:
+            t.probe_error = f"probe stopped reading: {e}"
+
+    def read_probe(self, t, now):
+        if not t.probe:
+            return
+        try:
+            data = os.read(t.probe.stdout.fileno(), 65536)
+        except BlockingIOError:
+            data = b""
+        if not data and t.probe.poll() is not None and not t.probe_error:
+            t.probe_error = f"probe exited with status {t.probe.returncode}"
+        *done, t.probe_buf = (t.probe_buf + data).split(b"\n")
+        for raw in done:
+            self.fact(t, raw.decode("utf-8", "replace").strip(), now)
+
+    # -------------------------------------------------------------- watches
+    def eval_watches(self, j, t, now, final=False):
+        fired = dict(j["status"].get("watches_fired", {}))
+        names = set()
+        for w in core.watches(j["dir"]):
+            name = w["name"]
+            names.add(name)
+            if not core.watch_live(w):
+                continue
+            path = os.path.join(j["dir"], "watch", name + ".json")
+            try:
+                mtime = os.path.getmtime(path)
+            except FileNotFoundError:
+                continue
+            ws = t.watch.get(name)
+            if ws is None or ws["mtime"] != mtime:            # new, or edited: (re)arm
+                ws = t.watch[name] = {"mtime": mtime, "scanned": w.get("after") or 0,
+                                      "fired": ws is None and name in fired, "since": now}
+                if ws["fired"] is False:
+                    fired.pop(name, None)
+            if ws["fired"]:
+                continue
+            hit = None
+            if w.get("match"):
+                hit = self.scan(j, t, ws, re.compile(w["match"]))
+            if hit:
+                self.fire(j, w, ws, fired, now, reason="match", line=hit[0], text=hit[1][:300])
+            elif w.get("idle") and not final:
+                quiet = now - max(t.out_at, ws["since"])
+                if quiet >= w["idle"]:
+                    self.fire(j, w, ws, fired, now, reason="idle", quiet=round(quiet))
+        for name in list(t.watch):
+            if name not in names:
+                del t.watch[name]
+        t.fired = fired
+
+    def scan(self, j, t, ws, rx):
+        """The first line after ws['scanned'] that matches, as (number, text); the partial last line included."""
+        first_in_tail = t.tail[0][0] if t.tail else t.nlines + 1
+        if ws["scanned"] + 1 < first_in_tail and ws["scanned"] < t.nlines:
+            lines = list(enumerate(core.log_lines(j["dir"])[:t.nlines], 1))      # older than the tail: read the log
+        else:
+            lines = list(t.tail)
+        for n, line in lines:
+            if n > ws["scanned"] and rx.search(line):
+                return n, line
+        ws["scanned"] = max(ws["scanned"], t.nlines)
+        if t.partial:
+            line = core.clean_line(t.partial)
+            if rx.search(line):
+                return t.nlines + 1, line
+        return None
+
+    def fire(self, j, w, ws, fired, now, **what):
+        ws["fired"] = True
+        fired[w["name"]] = dict(what, t=round(now, 1))
+        act = w.get("action", "wake")
+        core.emit(j["project"], j, "watch-fired", "system", watch=w["name"], do=act, owner=w.get("owner"), **what)
+        if act == "stop" and j["state"] in ("running", "paused"):
+            core.write_json(os.path.join(j["dir"], "stop.json"), {"by": f"watch {w['name']}", "t": now})
+            threading.Thread(target=backend.stop, args=(j,), daemon=True).start()
+
+    # -------------------------------------------------------------- status.json
+    def write_status(self, j, t, now, state, asking=None, stalled=False):
+        p, eta, rate = self.sample(t, now)
+        f = t.facts
+        st = {"state": state, "progress": p, "eta": round(eta) if eta is not None else None,
+              "rate": rate, "metrics": f["metrics"], "phase": f.get("phase"), "urls": f["urls"],
+              "artifacts": f["artifacts"], "asking": asking, "stalled": stalled, "active_at": round(t.active_at, 1),
+              "out_at": round(t.out_at, 1), "lines": t.nlines + (1 if t.partial else 0),
+              "watches_fired": getattr(t, "fired", j["status"].get("watches_fired", {})), "error": t.probe_error}
+        key = {k: v for k, v in st.items() if k not in ("active_at", "out_at")}
+        if key != t.written or now - (j["status"].get("updated") or 0) > 30:
+            st["updated"] = round(now, 1)
+            core.write_json(os.path.join(j["dir"], "status.json"), st)
+            t.written = key
+
+
+def main():
+    lock = core.hold_lock("jobd")
+    if not lock:
+        return 0                                  # another jobd runs
+    d, stamp = Daemon(), core.code_stamp(os.path.realpath(__file__))
+    while True:
+        if core.code_stamp(os.path.realpath(__file__)) != stamp:
+            return 0                              # upgraded: the next `job` command starts the new code
+        try:
+            if not d.tick():
+                return 0
+        except Exception as e:
+            core.log_error("jobd", e)
+        time.sleep(POLL)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
