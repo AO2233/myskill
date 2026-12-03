@@ -71,7 +71,7 @@ job wait train                                     # 放在后台；这期间 Cl
 
 - **训练跑完。** `job wait` 返回退出码和最后几行输出；`eval` 自动开始；你收到桌面通知；Claude 读结果，继续往下做。
 - **训练崩了。** 同上，但报告和通知会指出出错的那一行；`eval` 被取消。
-- **它问了个问题**（`Overwrite checkpoint? [y/N]`）。`job wait` 返回并说明情况。Claude 用 `job send train y` 回答；如果要输密码，Claude 会请你在 `job top` 里回答（选中该 job，按 Enter）。
+- **它问了个问题**（`Overwrite checkpoint? [y/N]`）。`job wait` 返回并说明情况。Claude 用 `job send train y` 回答；如果要输密码，Claude 会请你进入该 job 的终端回答（`job attach train`，或在 `job top` 里选中它按 Enter），然后用 `job wait train --past` 继续等：job 结束或问了新问题时叫醒它，不会因为你正在回答的这个问题反复返回。
 - **它卡住了**（3 分钟内没有输出，也没有 CPU、磁盘、网络活动）。`job wait` 返回"stalled"，Claude 看日志再决定怎么办。
 - **你插手了**，在 `job top` 里把它停掉。Claude 的 `job wait` 立刻返回："用户停止了它"。
 
@@ -89,12 +89,12 @@ job wait train                                     # 放在后台；这期间 Cl
 
 ```bash
 job run NAME [--] CMD...            # 在当前目录启动；立刻返回（-f：跟随输出）
-job wait NAME [-m RE] [-i S] [-t S] # 阻塞，直到结束、等输入、卡住，或输出匹配 RE
+job wait NAME [-m RE] [-i S] [-t S] # 阻塞，直到结束、等输入、卡住，或输出匹配 RE（--past：越过当前这次等输入或卡住）
 job ls                              # 本项目的 job（--all：所有项目）
 job log NAME [-n N]                 # 带行号的输出，像 cat -n
 ```
 
-`job wait` 的退出码：命令结束时是命令自己的退出码；超时、在等输入或卡住时是 124；job 不见了是 125；被你操作过是 126。报告第一行会写明是哪种。
+`job wait` 的退出码：命令结束时是命令自己的退出码；超时、在等输入或卡住时是 124；job 不见了是 125；被你操作过是 126。报告第一行会写明是哪种；加 `--json` 时，字段 `why` 用一个词说明。124 沿用 `timeout(1)` 的超时码。
 
 其他：
 

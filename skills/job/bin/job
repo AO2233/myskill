@@ -2,7 +2,7 @@
 """job: long-running commands in tmux terminals that you and the agent share.
 
   job run NAME [--] CMD...            start CMD (one argument: a shell string) in this directory; returns at once
-  job wait NAME [-m RE] [-i S] [-t S] block until the job ends, asks for input, stalls, or the condition holds
+  job wait NAME [-m RE] [-i S] [-t S] [--past]   block until the job ends, asks for input, stalls, or the condition holds
   job ls [--all]                      this project's jobs (every project's with --all)
   job log NAME [-n N] [-f]            output numbered like cat -n
   job send NAME TEXT... | --keys K... type into the job's terminal (+ Enter) | send tmux keys such as C-c
@@ -39,7 +39,7 @@ POLL = float(os.environ.get("JOB_POLL", 0.5))
 JOB_EXEC = os.path.join(HERE, "job-exec")
 
 HELP = {
-    "wait": """job wait NAME [-m REGEX [-a LINE]] [-i SEC] [-t SEC] [-n N] [--json]
+    "wait": """job wait NAME [-m REGEX [-a LINE]] [-i SEC] [-t SEC] [--past] [-n N] [--json]
 
 Blocks until the job needs you, then prints a report: what happened, where, the output around it numbered like
 cat -n, and the commands you are likely to need next. With no options it returns when the job ends, asks for input
@@ -49,6 +49,9 @@ foreground with -t below your tool's time limit and repeat.
   -m REGEX   return when a line of output matches (lines after -a LINE); the report marks the line with '>'
   -i SEC     return when there has been no new output for SEC seconds
   -t SEC     return after SEC seconds, to check in
+  --past     the job already asks for input or is stalled (waiting again would return at once): wait beyond that
+             one, until the job ends or the next ask or stall. For a prompt the user answers in its terminal.
+  --json     one JSON object; its "why" is one of ended, match, asking, stalled, idle, timeout, gone, user
 While it waits, its condition is a watch (`job watch ls NAME`) that the user can see and edit.
 
 """ + core.EXIT_TABLE,
@@ -139,6 +142,23 @@ def hints_running(j, again):
     r = ref_for(j)
     return [f"look: job log {r} · answer: job send {r} y · interrupt: job send {r} --keys C-c · stop: job stop {r}",
             f"keep waiting: {again}"]
+
+
+def hints_standing(j, again, why):
+    """After 'asks' or 'stalled': waiting again as before would return at once, so the next wait needs --past."""
+    r = ref_for(j)
+    nxt = again if "--past" in again.split() else again + " --past"
+    first = (f"you answer: job send {r} y · the user answers (always for a password): job attach {r}"
+             if why == "asking" else f"look: job log {r} · interrupt: job send {r} --keys C-c")
+    return [f"{first} · stop: job stop {r}",
+            f"then wait for what comes after it, in the background: {nxt}"]
+
+
+def standing_key(j):
+    """('asking', text) or ('stalled',) while the job stands asking or stalled, else None."""
+    if not core.standing(j):
+        return None
+    return ("asking", j["status"]["asking"]) if j["status"].get("asking") else ("stalled",)
 
 
 def hints_ended(j):
@@ -344,6 +364,7 @@ def cmd_wait(a):
     again = "job " + " ".join(shlex.quote(x) for x in sys.argv[1:])
     if j["state"] in core.ENDED:                         # nothing to wait for
         return finish_ended(a, j, pattern, again)
+    past = standing_key(j) if a.past else None          # --past: not this ask or stall but what comes after it
     wname = f"wait-{os.getpid()}"
     wpath = os.path.join(d, "watch", wname + ".json")
     os.makedirs(os.path.dirname(wpath), exist_ok=True)
@@ -366,21 +387,26 @@ def cmd_wait(a):
                 if act == "watch-fired" and det.get("watch") == wname:
                     j = core.load(d)
                     if det.get("reason") == "match":
-                        return out(a, j, f"matched /{a.match}/ at line {det['line']}; {core.summary(j)}", 0,
+                        return out(a, j, f"matched /{a.match}/ at line {det['line']}; {core.summary(j)}", 0, "match",
                                    mark=det["line"], hints=[f"next match: job wait {ref_for(j)} -m "
                                                             f"{shlex.quote(a.match)} -a {det['line']}"] +
                                    hints_running(j, again))
                     return out(a, core.load(d), f"no new output for {core.dur(det.get('quiet'))}; {core.summary(j)}",
-                               core.TIMEOUT, hints=hints_running(j, again))
+                               core.TIMEOUT, "idle", hints=hints_running(j, again))
                 if act in ("asking", "stalled"):
+                    if (("asking", det.get("text")) if act == "asking" else ("stalled",)) == past:
+                        continue                         # the one --past waits beyond
                     j = core.load(d)
                     what = f"asks for input: {det.get('text', '')}" if act == "asking" else \
                         f"stalled: no output, CPU, disk or network for {core.dur(det.get('quiet'))}"
-                    return out(a, j, what, core.TIMEOUT, hints=hints_running(j, again))
+                    return out(a, j, what, core.TIMEOUT, act, hints=hints_standing(j, again, act))
                 if act in ("lost", "cancelled"):
                     j = core.load(d)
-                    return out(a, j, f"{act}: {det.get('error', '')}", core.GONE)
+                    return out(a, j, f"{act}: {det.get('error', '')}", core.GONE, "gone")
                 others = ev.get("actor") not in (me, "system")
+                if past and others and act == "send":    # someone answered the ask --past waits beyond
+                    past = None
+                    continue
                 if others and (act in ("pause", "resume", "stop", "send") or
                                (act in ("watch-edit", "watch-rm") and det.get("watch") == wname)):
                     j = core.load(d)
@@ -389,11 +415,11 @@ def cmd_wait(a):
                     said = f" ({det['change']})" if det.get("change") else \
                         f": {det.get('text') or det.get('keys')!r}" if act == "send" else ""
                     return out(a, j, f"the {ev['actor']} {did}{said}; now {core.summary(j)}", core.INTERRUPTED,
-                               hints=hints_running(j, again))
+                               "user", hints=hints_running(j, again))
             now = time.time()
             if a.timeout and now - start >= a.timeout:
                 j = core.load(d)
-                return out(a, j, f"waited {core.dur(a.timeout)}; {core.summary(j)}", core.TIMEOUT,
+                return out(a, j, f"waited {core.dur(a.timeout)}; {core.summary(j)}", core.TIMEOUT, "timeout",
                            hints=hints_running(j, again))
             if now - checked > 2:
                 checked = now
@@ -401,12 +427,15 @@ def cmd_wait(a):
                     print(f"{j['name']}: gone. Its files were deleted.")
                     return core.GONE
                 jj = core.load(d)
-                standing = core.standing(jj)                 # already asking or stalled: no new event will come
-                if standing:
-                    return out(a, jj, standing, core.TIMEOUT, hints=hints_running(jj, again))
+                key = standing_key(jj)                   # already asking or stalled: no new event will come
+                if key != past:                          # moved on from the one --past waits beyond
+                    past = None
+                    if key:
+                        return out(a, jj, core.standing(jj), core.TIMEOUT, key[0],
+                                   hints=hints_standing(jj, again, key[0]))
                 if not os.path.exists(wpath):
                     j = core.load(d)
-                    return out(a, j, f"the watch was removed; {core.summary(j)}", core.INTERRUPTED,
+                    return out(a, j, f"the watch was removed; {core.summary(j)}", core.INTERRUPTED, "user",
                                hints=hints_running(j, again))
                 if jj["state"] in core.ENDED:            # the event can be missed if the file rotated twice
                     return finish_ended(a, jj, pattern, again)
@@ -421,19 +450,21 @@ def cmd_wait(a):
 
 def finish_ended(a, j, pattern, again):
     if j["state"] in ("lost", "cancelled"):
-        return out(a, j, core.summary(j), core.GONE)
+        return out(a, j, core.summary(j), core.GONE, "gone")
     if pattern:                                          # a match in the final output still counts as a match
         lines = core.log_lines(j["dir"])
         for i in range(a.after, len(lines)):
             if pattern.search(lines[i]):
-                return out(a, j, f"matched /{a.match}/ at line {i + 1}; since then: {core.summary(j)}", 0, mark=i + 1,
-                           hints=hints_ended(j))
-    return out(a, j, core.summary(j), j["exit"]["code"], hints=hints_ended(j))
+                return out(a, j, f"matched /{a.match}/ at line {i + 1}; since then: {core.summary(j)}", 0, "match",
+                           mark=i + 1, hints=hints_ended(j))
+    return out(a, j, core.summary(j), j["exit"]["code"], "ended", hints=hints_ended(j))
 
 
-def out(a, j, event, status, mark=None, hints=()):
+def out(a, j, event, status, why, mark=None, hints=()):
+    """why, one word for programs: ended, match, asking, stalled, idle, timeout, gone or user."""
     if a.json:
-        print(json.dumps({"event": event, "status": status, "id": j["id"], "name": j["name"], "state": j["state"],
+        print(json.dumps({"why": why, "event": event, "status": status, "id": j["id"], "name": j["name"],
+                          "state": j["state"],
                           "line": mark, "exit": j.get("exit"), "progress": j["status"].get("progress")},
                          ensure_ascii=False))
     else:
@@ -728,6 +759,8 @@ def parser():
     w.add_argument("-a", dest="after", type=int, default=0, metavar="LINE", help="-m looks after this line (default 0)")
     w.add_argument("-i", dest="idle", type=float, metavar="SEC", help="return after SEC seconds without new output")
     w.add_argument("-t", dest="timeout", type=float, metavar="SEC", help="return after SEC seconds")
+    w.add_argument("--past", action="store_true",
+                   help="the job already asks or is stalled: wait for what comes after it, not that again")
     w.add_argument("-n", type=int, default=TAIL, metavar="N", help=f"lines of output in the report (default {TAIL}, 0 = all)")
     w.add_argument("--json", action="store_true", help="one JSON object instead of the report")
     ls = sub.add_parser("ls", help="jobs of this project")

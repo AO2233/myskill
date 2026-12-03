@@ -1,6 +1,6 @@
 ---
 name: job
-description: Long-running commands (training, builds, installs, downloads, servers, batch runs — anything over a minute) as jobs in tmux terminals the user can watch and step into, surviving the session and context compaction. `job wait` wakes you when a job ends, asks for input, stalls, or prints what you look for. Background Bash is turned into jobs automatically by a hook.
+description: Long-running commands (training, builds, installs, downloads, servers, batch runs — anything over a minute) and any command that may need the user's input (sudo, passwords, logins, confirmations) as jobs in tmux terminals the user can watch and step into, surviving the session and context compaction. `job wait` wakes you when a job ends, asks for input, stalls, or prints what you look for. Background Bash is turned into jobs automatically by a hook.
 ---
 
 # job
@@ -8,6 +8,7 @@ description: Long-running commands (training, builds, installs, downloads, serve
 ```
 job run NAME [--] CMD...               start in this directory; returns at once (one argument = a shell string)
 job wait NAME [-m RE] [-i S] [-t S]    block until it needs you; run it in the background to be woken
+                    [--past]            after an ask or a stall: wait beyond it
 job ls                                 this project's jobs, one line each (--all: every project)
 job log NAME [-n N]                    output numbered like cat -n
 ```
@@ -26,11 +27,11 @@ then the output around it with line numbers, then the commands you likely need n
 The first report line always says which, so 124 from the command and 124 from a timeout can't be confused.
 
 - **Woken**: Claude Code, OpenCode: `job wait NAME` as a background task. Elsewhere: `job wait NAME -t 540` in the foreground, repeated.
-- **After "asks" or "stalled"**, act first (answer, read `job log`, ask the user): waiting again returns at once while the job still asks or is stalled.
+- **After "asks" or "stalled"**, act first (answer, read `job log`, ask the user), then wait again with `--past` in the background: a plain `job wait` returns at once while the job still asks or is stalled. When the user is to answer, start that `--past` wait in the same turn you tell them, or nothing wakes you when the job ends.
 - **Automatic**: background Bash and known-long commands (installs, builds, downloads, training) already become `job run -f`; the Bash description is the job name.
 - **Context**: each prompt gets one line about jobs that ended, ask or stalled, and what the user did to them since your last turn. Answer progress questions from `job ls`, not memory.
 - **Commands**: self-contained (`cd`, `source .venv/bin/activate`, `uv run`); non-interactive flags (`-y`); with `| tee`, start with `set -o pipefail;`.
-- **Input**: a command that may prompt (sudo, logins, confirmations) goes through `job run`, never plain Bash, which can't take input and just hangs. Never type secrets: ask the user to answer in the terminal (`job top`, select the job, Enter).
+- **Input**: a command that may prompt (sudo, logins, confirmations) goes through `job run`, never plain Bash, which can't take input and just hangs. Never type secrets: ask the user to answer in the terminal (`job attach NAME`, or `job top`, select the job, Enter).
 - **Your scripts** report: `echo "::job progress $i $n steps"`, `echo "::job metric loss $l"`, `echo "::job phase eval"`: the best progress, ETA and stall detection.
 - **Names**: short and meaningful (`train-lora`, `dl-qwen`). A name means the newest job of that name; reuse it only for the same work run again.
 - **Before ending a reply**, run `job ls`: every running job either has a `job wait` that will wake you, or the user knows what it waits for.

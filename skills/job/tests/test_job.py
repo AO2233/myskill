@@ -603,6 +603,45 @@ class FixesTest(Base):
         finally:
             fast.close()
 
+    def test_past_waits_beyond_the_ask_or_stall_already_standing(self):
+        fast = Env(JOB_STALL="2")
+        try:
+            p = fast.project()
+            fast.job("run", "pw", "read -p 'Password: ' x; sleep 1; echo got $x; read -p 'Again? [y/N] ' y; "
+                     "echo got2 $y", cwd=p)
+            r = fast.job("wait", "pw", "--json", cwd=p, timeout=20)
+            self.assertEqual((r.returncode, json.loads(r.stdout)["why"]), (124, "asking"), r.stdout)
+            r = fast.job("wait", "pw", cwd=p, timeout=20)            # plain wait: the same ask, at once
+            self.assertEqual(r.returncode, 124, r.stdout)
+            self.assertIn("job wait pw --past", r.stdout)            # and the report says how to wait beyond it
+            pane = json.loads(read(os.path.join(fast.jobdir(p, "pw"), "run.json")))["pane"]
+
+            def user():                                          # types in the terminal itself: no send event
+                time.sleep(3)
+                fast.tmux("send-keys", "-t", pane, "secret", "Enter")
+            t = threading.Thread(target=user)
+            t.start()
+            start = time.time()
+            r = fast.job("wait", "pw", "--past", "--json", cwd=p, timeout=30)
+            t.join()
+            ev = json.loads(r.stdout)
+            self.assertGreater(time.time() - start, 2.5, r.stdout)  # not the ask it was told to wait beyond
+            self.assertEqual((r.returncode, ev["why"]), (124, "asking"), r.stdout)
+            self.assertIn("Again? [y/N]", ev["event"])               # but a new one still wakes it
+            fast.tmux("send-keys", "-t", pane, "y", "Enter")
+            r = fast.job("wait", "pw", "--past", "--json", cwd=p, timeout=30)
+            self.assertEqual((r.returncode, json.loads(r.stdout)["why"]), (0, "ended"), r.stdout)
+            self.assertIn("got2 y", fast.job("log", "pw", cwd=p).stdout)
+
+            fast.job("run", "slow", "echo hi; sleep 5; echo moved; sleep 1", cwd=p)
+            r = fast.job("wait", "slow", "--json", cwd=p, timeout=20)
+            self.assertEqual((r.returncode, json.loads(r.stdout)["why"]), (124, "stalled"), r.stdout)
+            r = fast.job("wait", "slow", "--past", "--json", cwd=p, timeout=30)
+            self.assertEqual((r.returncode, json.loads(r.stdout)["why"]), (0, "ended"), r.stdout)
+            self.assertEqual(fast.errors(), "")
+        finally:
+            fast.close()
+
     def test_run_options_after_the_name(self):
         self.run_job("first", "echo one")
         self.assertEqual(self.wait("first").returncode, 0)

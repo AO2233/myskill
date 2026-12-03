@@ -27,7 +27,7 @@ def message(ev):
             return f"✓ {name} done", f"took {d.get('took', '?')}"
         return f"✗ {name} failed ({core.exit_words(d)})", f"{d.get('error', '')}\ntook {d.get('took', '?')}"
     if act == "asking":
-        return f"? {name} needs input", f"{d.get('text', '')}\nanswer: job top → enter, or job send {name} TEXT"
+        return f"? {name} needs input", f"{d.get('text', '')}\nanswer: job attach {name} (or job top → enter)"
     if act == "stalled":
         return f"! {name} stalled", f"nothing moved for {core.dur(d.get('quiet'))}\n{d.get('last', '')}"
     if act in ("lost", "cancelled"):

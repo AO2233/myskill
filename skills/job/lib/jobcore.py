@@ -28,7 +28,7 @@ exit status of `job wait` (and `job run -f`):
   -t / -i passed, the job asks for input, or it stalled     124
   the job is gone (its files or terminal disappeared)        125
   someone else acted on the job (pause, stop, send, edited or removed the watch)   126
-the first line of the report says which; --json gives it structured."""
+the first line of the report says which; --json gives it as "why". After an ask or a stall, wait with --past."""
 
 LIVE = ("queued", "starting", "running", "paused")
 ENDED = ("done", "failed", "stopped", "cancelled", "lost")

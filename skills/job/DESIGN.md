@@ -20,7 +20,7 @@ Non-goals: macOS/Windows (TODO.md stays; Linux-only calls are kept in one module
 | state | files under `~/.job/` (own dotdir, like `~/.codex`, `~/.claude`), per project, **one writer per file**, atomic replace; `jobd` computes all derived state |
 | project | the cwd where the job was started, encoded like Claude Code does (`/` and `.` → `-`): `~/.job/projects/-home-ao-Project-myskill/` |
 | agent burden | minimal: four commands, a short SKILL.md, one-line context; everything else is opt-in (below) |
-| `job wait` exit status | like `timeout(1)`: the command's own status when it ended; 124 timeout / idle / stalled; 125 job gone; 126 interrupted by a user action. First report line names the event; `--json` gives it structured |
+| `job wait` exit status | like `timeout(1)`: the command's own status when it ended; 124 timeout / idle / stalled; 125 job gone; 126 interrupted by a user action. First report line names the event; `--json` gives it structured, `why` in one word. After asking / stalled, waiting again returns at once (the state still stands), so `--past` waits beyond that one: until it moves on, then as usual |
 | Claude Code hook rewriting | kept, moved to `job-hook`; `JOB_NO_WRAP=1` turns it off |
 | tmux | own server `tmux -L job` under unit `jobd-tmux` |
 | language | Python stdlib for everything but `job-top` (Textual via `uv run --script`) |

@@ -78,7 +78,9 @@ Then one of these happens:
   itself. You get a desktop notification. Claude reads the result and carries on.
 - **Training crashes.** Same, but the report and notification point at the error line. `eval` is cancelled.
 - **It asks a question** (`Overwrite checkpoint? [y/N]`). `job wait` returns and says so. Claude answers with
-  `job send train y`, or, for a password, asks you to answer in `job top` (select the job, Enter).
+  `job send train y`, or, for a password, asks you to answer in the job's terminal (`job attach train`, or select
+  it in `job top` and press Enter) and waits with `job wait train --past`, which wakes it when the job ends or asks
+  something new, not again for the question you are answering.
 - **It hangs** (no output, CPU, disk or network for 3 minutes). `job wait` returns "stalled"; Claude looks at the
   log and decides what to do.
 - **You step in** and stop it in `job top`. Claude's `job wait` returns at once: "the user stopped it".
@@ -97,13 +99,14 @@ For Claude (and you):
 
 ```bash
 job run NAME [--] CMD...            # start in this directory; returns at once (-f: follow the output)
-job wait NAME [-m RE] [-i S] [-t S] # block until it ends, asks for input, stalls, or prints RE
+job wait NAME [-m RE] [-i S] [-t S] # block until it ends, asks for input, stalls, or prints RE (--past: beyond the current ask or stall)
 job ls                              # this project's jobs (--all: every project)
 job log NAME [-n N]                 # output numbered like cat -n
 ```
 
 `job wait` exits with the command's own status when it ended, 124 when a time limit passed or the job asks or
-stalled, 125 when the job is gone, 126 when you acted on it. The first line of its report says which.
+stalled (124, as `timeout(1)` uses), 125 when the job is gone, 126 when you acted on it. The first line of its
+report says which; with `--json`, the field `why` says it in one word.
 
 More:
 
