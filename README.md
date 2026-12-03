@@ -111,6 +111,7 @@ More:
 job send NAME y                     # type into the terminal (+ Enter); --keys C-c for keys
 job stop|pause|resume|rerun NAME
 job attach NAME                     # open its terminal here (ctrl-b d to leave)
+job rm NAME... | --ended [--older-than DAYS]   # delete ended jobs; nothing else ever deletes them
 job top                             # the live view
 job help [wait|watch|after|report|probe|files]
 ```
@@ -152,6 +153,7 @@ job run eval --after train:ok -- uv run eval.py         # queued; :fail, :any, o
 | `↑` `↓` / `j` `k` | select a job |
 | `Enter` | open the job's terminal (answer a prompt, type a password, Ctrl-C); `Ctrl-b d` comes back |
 | `p` / `x x` / `r` / `c` | pause or resume / stop / rerun / cancel a queued job |
+| `d d` | delete an ended job (its files and log) |
 | `e` | edit the selected job's watch |
 | `q` | quit |
 
@@ -188,7 +190,9 @@ Small programs, one task each, sharing files rather than state in memory; each f
 
 `jobd` and `job-notify` start when needed and exit after 10 minutes with nothing to do, or when their code changes.
 Files live in `~/.job/projects/<project path with / as ->/`: `events`, and per job `meta.json`, `out.log`,
-`run.json`, `exit.json`, `status.json`, `watch/`. Ended jobs are listed for a day and deleted after a week. Errors
+`run.json`, `exit.json`, `status.json`, `watch/`. Every job is kept, with its full log, until you delete it
+(`job rm`, or `d d` in `job top`); nothing deletes jobs by itself. An ended job's terminal closes after a day, which
+loses nothing: `out.log` has everything it showed. Errors
 caught by hooks and daemons go to `~/.job/errors.log`; `job ls`, `job top` and the status line point at it.
 
 Tests: `python3 -m unittest discover -s skills/job/tests` (about 90 s; private `JOB_HOME` and tmux server, your jobs

@@ -31,7 +31,7 @@ Non-goals: macOS/Windows (TODO.md stays; Linux-only calls are kept in one module
 |---|---|---|
 | `job` | CLI for people and agents: `run ls log wait send stop pause resume cancel rerun attach watch help` | `meta.json`, `env.json` (once, at creation), `watch/*.json`, `stop.json`, appends to `events` |
 | `job-exec` | runs inside the job's tmux pane: systemd scope, pipe-pane to `out.log`, records the end | `run.json`, `exit.json`, appends `ended` |
-| `jobd` | daemon (user unit `jobd`): activity, progress, asking, stalled; evaluates watches; starts queued jobs whose dependencies are met | `status.json`, appends to `events` |
+| `jobd` | daemon (user unit `jobd`): activity, progress, asking, stalled; evaluates watches; starts queued jobs whose dependencies are met; closes the terminals of jobs ended a day ago (never deletes a job) | `status.json`, appends to `events` |
 | `job-top` | TUI (`job top` execs it; separate only for its Textual dependency); every action on a job is a `job` command; also lists Claude Code's own commands read-only (`lib/harness.py`) | nothing |
 | `job-hook` | Claude Code adapter: `pre`, `session`, `prompt`, `statusline` | nothing |
 | `job-notify` | follows `events`, sends desktop notifications | nothing |
@@ -57,6 +57,8 @@ Shared code: `lib/jobcore.py` (paths, atomic I/O, state reading, exit-code table
                             artifacts, asking, stalled, active_at                          — jobd
     <id>/watch/<name>.json  match, idle, timeout, owner, action, edited_by                 — job watch / job wait
 ```
+
+Jobs are kept, ended or not, until `job rm` (or `d d` in `job-top`) deletes their directory; nothing else deletes a job. The deletion appends `removed`.
 
 Job ids are unique across projects, so `job log ID` works from anywhere; names reach other projects only for reading (`log`, `wait`, `--after`): `stop`, `pause`, `resume`, `send`, `cancel`, `rerun` and watch changes take this project's names only; `job ls` shows the current project, `job ls --all` every project, and an empty `job ls` says how many jobs run elsewhere.
 

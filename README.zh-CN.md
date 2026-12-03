@@ -102,6 +102,7 @@ job log NAME [-n N]                 # 带行号的输出，像 cat -n
 job send NAME y                     # 往终端里输入（并回车）；--keys C-c 发送按键
 job stop|pause|resume|rerun NAME
 job attach NAME                     # 在当前终端打开它的终端（ctrl-b d 退出）
+job rm NAME... | --ended [--older-than DAYS]   # 删除已结束的 job；除此之外什么都不会删 job
 job top                             # 实时总览
 job help [wait|watch|after|report|probe|files]
 ```
@@ -137,6 +138,7 @@ job run eval --after train:ok -- uv run eval.py         # 排队；也可以 :fa
 | `↑` `↓` / `j` `k` | 选择 job |
 | `Enter` | 进入 job 的终端（回答提问、输密码、按 Ctrl-C）；`Ctrl-b d` 返回 |
 | `p` / `x x` / `r` / `c` | 暂停或继续 / 停止 / 重跑 / 取消排队中的 job |
+| `d d` | 删除已结束的 job（文件和日志） |
 | `e` | 编辑选中 job 的监视条件 |
 | `q` | 退出 |
 
@@ -167,7 +169,7 @@ line = subprocess.run(["python3", "-I", os.path.expanduser("~/.claude/skills/job
 | `job-hook` | Claude Code 的 hook 和状态栏 |
 | `job-top` | 实时总览（`job top` 会运行它）；单独成一个程序只是因为它依赖 Textual，要通过 `uv` 运行 |
 
-`jobd` 和 `job-notify` 按需启动，闲置 10 分钟或代码更新后自动退出。文件放在 `~/.job/projects/<项目路径，/ 换成 ->/`：`events`，以及每个 job 的 `meta.json`、`out.log`、`run.json`、`exit.json`、`status.json`、`watch/`。结束的 job 列出一天，一周后删除。hook 和后台程序捕获的错误写入 `~/.job/errors.log`，`job ls`、`job top` 和状态栏会提示它。
+`jobd` 和 `job-notify` 按需启动，闲置 10 分钟或代码更新后自动退出。文件放在 `~/.job/projects/<项目路径，/ 换成 ->/`：`events`，以及每个 job 的 `meta.json`、`out.log`、`run.json`、`exit.json`、`status.json`、`watch/`。所有 job 连同完整日志一直保留，直到你删除（`job rm`，或在 `job top` 里按 `d d`），不会自动删除。已结束 job 的终端窗口一天后关闭，这不会丢任何内容：`out.log` 里有终端显示过的全部输出。hook 和后台程序捕获的错误写入 `~/.job/errors.log`，`job ls`、`job top` 和状态栏会提示它。
 
 测试：`python3 -m unittest discover -s skills/job/tests`（约 90 秒；使用独立的 `JOB_HOME` 和 tmux 服务，不会碰你的 job）。
 

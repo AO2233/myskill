@@ -124,7 +124,8 @@ class JobTop(App):
     #keys {{ width: auto; }}
     """
     BINDINGS = [("q", "quit", ""), ("p", "pause", ""), ("x", "stop", ""), ("r", "rerun", ""), ("e", "edit", ""),
-                ("c", "cancel", ""), ("j", "down", ""), ("k", "up", "")]
+                ("c", "cancel", ""), ("d", "delete", ""), ("j", "down", ""),
+                ("k", "up", "")]
     COLUMNS = (("", "st", 1), ("NAME", "name", 22), ("PROGRESS", "prog", 19), ("", "detail", 24),
                ("RATE", "rate", 10), ("ETA", "eta", 6), ("AGE", "age", 6), ("PROJECT", "proj", 14))
 
@@ -391,7 +392,7 @@ class JobTop(App):
         else:
             wide = self.size.width >= 110
             for k, d in (("enter", "terminal"), ("p", "pause"), ("x", "stop"), ("r", "rerun"), ("e", "edit watch"),
-                         ("c", "cancel"), ("q", "quit")):
+                         ("c", "cancel"), ("d", "delete"), ("q", "quit")):
                 t.append(k, style="bold")
                 t.append(f" {d}   " if wide else "  ", style=MUTED)
         self.query_one("#keys", Static).update(t)
@@ -439,17 +440,39 @@ class JobTop(App):
         j = self.selected()
         if not j or j["state"] not in ("running", "paused"):
             return
-        if self.confirm and time.time() - self.confirm < 3:
-            self.confirm = 0
+        if self.confirmed("x"):
             self.show_keys()
             if j.get("harness"):
                 self.claude_signal(j, signal.SIGTERM)
             else:
                 self.job("stop", j["id"])
         else:
-            self.confirm = time.time()
-            self.show_keys(f"press x again to stop {j['name']}")
-            self.set_timer(3, lambda: self.show_keys() if not self.confirm or time.time() - self.confirm >= 3 else None)
+            self.ask_confirm("x", f"press x again to stop {j['name']}")
+
+    def confirmed(self, key):
+        """The second press of `key` within 3 seconds."""
+        ok = bool(self.confirm) and self.confirm[1] == key and time.time() - self.confirm[0] < 3
+        self.confirm = 0
+        return ok
+
+    def ask_confirm(self, key, msg):
+        self.confirm = (time.time(), key)
+        self.show_keys(msg)
+        self.set_timer(3, lambda: self.show_keys() if not self.confirm or time.time() - self.confirm[0] >= 3 else None)
+
+    def action_delete(self):
+        j = self.selected()
+        if not j:
+            return
+        if j.get("harness"):
+            return self.flash("Claude Code's command: nothing of job's to delete")
+        if j["state"] not in core.ENDED and j["state"] != "broken":
+            return self.flash("delete works on ended jobs (stop it first)")
+        if self.confirmed("d"):
+            self.show_keys()
+            self.job("rm", j["id"])
+        else:
+            self.ask_confirm("d", f"press d again to delete {j['name']}: its files and log")
 
     def action_rerun(self):
         j = self.selected()

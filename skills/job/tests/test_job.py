@@ -648,6 +648,54 @@ class FixesTest(Base):
         self.assertFalse(backend.runs(1 << 30, "x"))
 
 
+class KeepTest(Base):
+    """Jobs stay, ended or not, until `job rm` deletes them."""
+
+    def age(self, name, days):
+        """Pretend the job ended `days` ago."""
+        d = self.w.jobdir(self.p, name)
+        path = os.path.join(d, "exit.json")
+        ex = json.loads(read(path))
+        ex["ended"] -= days * 86400
+        with open(path, "w") as f:
+            json.dump(ex, f)
+        return d
+
+    def test_old_jobs_are_kept_and_listed(self):
+        self.run_job("old", "echo kept")
+        self.assertEqual(self.wait("old").returncode, 0)
+        d = self.age("old", 30)
+        time.sleep(1.5)                                   # several jobd ticks
+        self.assertTrue(os.path.isdir(d))
+        self.assertIn("old", self.w.job("ls", cwd=self.p).stdout)
+        self.assertIn("kept", self.w.job("log", "old", cwd=self.p).stdout)
+
+    def test_rm(self):
+        self.run_job("a", "true")
+        self.run_job("b", "true")
+        self.run_job("c", "true")
+        self.run_job("live", "sleep 20")
+        for n in "abc":
+            self.assertEqual(self.wait(n).returncode, 0)
+        self.age("a", 10)
+        r = self.w.job("rm", "live", "a", cwd=self.p)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("live is running", r.stderr)
+        self.assertIn("a", self.w.job("ls", cwd=self.p).stdout)          # nothing deleted
+        r = self.w.job("rm", "--ended", "--older-than", "5", cwd=self.p)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("deleted 1 job(s): a ", r.stdout)
+        r = self.w.job("rm", "b", cwd=self.p)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.w.job("rm", "--ended", cwd=self.p)
+        self.assertIn("deleted 1 job(s): c ", r.stdout)
+        out = self.w.job("ls", cwd=self.p).stdout
+        self.assertIn("live", out)
+        self.assertNotIn(" b ", out)
+        self.assertEqual(self.w.job("rm", "b", cwd=self.p).returncode, 1)
+        self.w.job("stop", "live", "--grace", "1", cwd=self.p)
+
+
 class HarnessTest(unittest.TestCase):
     """Claude Code's commands, found through /proc as job top lists them."""
 

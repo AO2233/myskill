@@ -9,6 +9,7 @@
   job stop|pause|resume NAME
   job rerun NAME [-- CMD...]          run it again in the same directory, optionally with a new command
   job attach NAME                     open the job's terminal (ctrl-b d to leave)
+  job rm NAME... | --ended [--older-than DAYS]   delete ended jobs: files, log, terminal (nothing else deletes them)
   job top                             live view: every job, plus Claude Code's own commands (read-only)
   job watch ls|add|edit|rm NAME ...   the conditions waiting on a job, visible and editable
   job help [TOPIC]                    topics: wait, watch, after, report, probe, files
@@ -81,7 +82,8 @@ A name without a slash is looked up in ~/.config/job/probes/.""",
   projects/<...>/<id>/run.json, exit.json   how it ran (job-exec)    status.json  progress, asking, stalled (jobd)
   projects/<...>/<id>/watch/*.json          conditions (job)         stop.json  who stopped it (job stop)
   errors.log                                errors caught by hooks and daemons
-Each file has one writer. Ended jobs are listed for a day and deleted after a week.""",
+Each file has one writer. Jobs are kept, ended or not, until `job rm` deletes them; an ended job's terminal
+closes after a day (out.log has all of it).""",
 }
 
 
@@ -550,6 +552,30 @@ def cmd_cancel(a):
     return 0
 
 
+def cmd_rm(a):
+    """Delete ended jobs. Jobs are never deleted otherwise."""
+    if a.ended == bool(a.names):
+        raise core.JobError("give job names or --ended, not both")
+    if a.older_than is not None and not a.ended:
+        raise core.JobError("--older-than goes with --ended")
+    if a.ended:
+        cutoff = time.time() - (a.older_than or 0) * 86400
+        js = [j for j in core.jobs(core.project_dir(os.getcwd()))
+              if j["state"] == "broken" or (j["state"] in core.ENDED and (j.get("ended") or 0) <= cutoff)]
+    else:
+        js = [core.load(core.resolve(ref, local=True)) for ref in a.names]
+    live = [j for j in js if j["state"] in core.LIVE]
+    if live:
+        raise core.JobError(", ".join(f"{j['name']} is {j['state']}" for j in live) +
+                            "; stop it first (job cancel for a queued job). Nothing was deleted")
+    for j in js:
+        backend.kill_window(j["id"])
+        shutil.rmtree(j["dir"])
+        core.emit(j["project"], j, "removed")
+    print(f"deleted {len(js)} job(s)" + (": " + ", ".join(f"{j['name']} ({j['id']})" for j in js) if js else ""))
+    return 0
+
+
 def cmd_rerun(a):
     j = need(a.name, local=True)
     if j["state"] in core.LIVE:
@@ -727,6 +753,10 @@ def parser():
     rr.add_argument("name", metavar="NAME")
     rr.add_argument("cmd", nargs=argparse.REMAINDER, metavar="CMD")
     sub.add_parser("attach", help="open the job's terminal").add_argument("name", metavar="NAME")
+    rm = sub.add_parser("rm", help="delete ended jobs (nothing else deletes them)")
+    rm.add_argument("names", nargs="*", metavar="NAME")
+    rm.add_argument("--ended", action="store_true", help="every ended job of this project")
+    rm.add_argument("--older-than", type=float, metavar="DAYS", help="with --ended: only those ended DAYS ago or more")
     wt = sub.add_parser("watch", help="conditions on a job (job help watch)")
     wt.add_argument("op", choices=["ls", "add", "edit", "rm"])
     wt.add_argument("name", metavar="NAME")
@@ -744,7 +774,7 @@ def main():
     a = parser().parse_args()
     handler = {"run": cmd_run, "wait": cmd_wait, "ls": cmd_ls, "log": cmd_log, "send": cmd_send, "stop": cmd_control,
                "pause": cmd_control, "resume": cmd_control, "cancel": cmd_cancel, "rerun": cmd_rerun,
-               "attach": cmd_attach, "watch": cmd_watch, "top": cmd_top, "help": cmd_help}[a.sub]
+               "attach": cmd_attach, "rm": cmd_rm, "watch": cmd_watch, "top": cmd_top, "help": cmd_help}[a.sub]
     try:
         code = handler(a)
     except core.JobError as e:

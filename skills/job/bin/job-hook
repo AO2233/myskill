@@ -171,7 +171,7 @@ def mine(ev, pd, here, session):
 
 def prune_cursors():
     """Cursor files of sessions not seen for a week."""
-    hd, cutoff = os.path.join(core.HOME, "hooks"), time.time() - core.PRUNE
+    hd, cutoff = os.path.join(core.HOME, "hooks"), time.time() - core.CURSOR_KEEP
     for n in core._listdir(hd):
         try:
             if os.path.getmtime(os.path.join(hd, n)) < cutoff:

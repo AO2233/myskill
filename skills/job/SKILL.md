@@ -29,7 +29,25 @@ The first report line always says which, so 124 from the command and 124 from a 
 - **Automatic**: background Bash and known-long commands (installs, builds, downloads, training) already become `job run -f`; the Bash description is the job name.
 - **Context**: each prompt gets one line about jobs that ended, ask or stalled, and what the user did to them since your last turn. Answer progress questions from `job ls`, not memory.
 - **Commands**: self-contained (`cd`, `source .venv/bin/activate`, `uv run`); non-interactive flags (`-y`); with `| tee`, start with `set -o pipefail;`. Never type secrets: ask the user to answer in the terminal (`job top`, select the job, Enter).
-- **Your scripts** can report: `echo "::job progress $i $n steps"`, `echo "::job metric loss $l"`. Downloads need nothing special: `job run dl -- aria2c -c -x16 URL`.
+- **Your scripts** report: `echo "::job progress $i $n steps"`, `echo "::job metric loss $l"`, `echo "::job phase eval"`: the best progress, ETA and stall detection.
+- **Names**: short and meaningful (`train-lora`, `dl-qwen`), unique within the project.
 - **Before ending a reply**, run `job ls`: every running job either has a `job wait` that will wake you, or the user knows what it waits for.
 
-More, when needed: `job help TOPIC` — `wait`, `watch` (conditions the user can see and edit), `after` (run when another job ends: `--after build:ok`), `report` (`::job` lines), `probe`, `files`. `job send NAME y` answers a prompt; `job stop|pause|resume|rerun NAME` (names of this project only; ids reach any). `job top` is the user's live view.
+## Patterns
+
+- **Pipeline**: `job run train --after dl:ok -- …`, `job run eval --after train:ok -- …`; on failure `--after train:fail`.
+- **Milestone**: `job watch add train ckpt -m 'saved checkpoint-5000'`, then `job run eval5k --after train@ckpt -- …`.
+- **Server**: `job wait srv -m 'Listening|ready|Traceback'`, then go on while it runs.
+- **Stop on a condition** (when the user wants it): `job watch add train guard -m nan --action stop`.
+- **Download**: `job run dl -- aria2c -c -x16 URL`; always `-c`, so `job rerun dl` resumes.
+
+## Watch out
+
+- Tools that redraw their progress every second (aria2c, some downloaders) never count as stalled, even when stuck at
+  0 B/s: wait with `-t 1800` and check the speed in `job ls`.
+- A job quiet for 3 minutes (no output, CPU, disk or network: long links, data prep) is reported stalled. Look at
+  `job log` before calling it a failure. The threshold is the user's setting (`JOB_STALL`), not yours.
+- `◆ claude` rows in `job top` are your plain Bash commands: the user can only watch and stop them. Anything that may
+  need input (sudo, prompts, logins) goes through `job run`.
+
+More, when needed: `job help TOPIC` — `wait`, `watch` (conditions the user can see and edit), `after` (run when another job ends: `--after build:ok`), `report` (`::job` lines), `probe`, `files`. `job send NAME y` answers a prompt; `job stop|pause|resume|rerun NAME` (names of this project only; ids reach any). Jobs are kept until deleted: `job rm` only when the user asks. `job top` is the user's live view.

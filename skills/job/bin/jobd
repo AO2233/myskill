@@ -2,14 +2,13 @@
 """jobd: works out what every job is doing, and acts on it. Started on demand by `job`; one instance (a lock).
 
 The only writer of status.json (progress, rate, ETA, metrics, asking, stalled, paused, watches fired, lost /
-cancelled). Evaluates watches, starts queued jobs whose dependencies hold, closes terminals of jobs ended a day ago
-and deletes jobs ended a week ago. Appends asking / stalled / lost / cancelled / started / watch-fired events.
+cancelled). Evaluates watches, starts queued jobs whose dependencies hold, closes the terminals of jobs ended a day ago
+(their files stay until `job rm`). Appends asking / stalled / lost / cancelled / started / watch-fired events.
 Exits after JOB_DAEMON_IDLE seconds (default 600) with no live job and no standing watch.
 """
 import collections
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -103,11 +102,9 @@ class Daemon:
         ended = j.get("ended")
         if not ended:
             return
-        if now - ended > core.RECENT and j["id"] not in self.closed:
-            backend.kill_window(j["id"])
+        if now - ended > core.CLOSE_TERMINAL and j["id"] not in self.closed:
+            backend.kill_window(j["id"])                 # out.log keeps everything the terminal showed
             self.closed.add(j["id"])
-        if now - ended > core.PRUNE:
-            shutil.rmtree(j["dir"], ignore_errors=True)
 
     def finish(self, j, state, why):
         """Mark a job that cannot end by itself: lost (no exit record) or cancelled (dependency can't hold)."""

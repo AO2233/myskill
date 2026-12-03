@@ -15,8 +15,8 @@ HOME = os.path.abspath(os.path.expanduser(os.environ.get("JOB_HOME") or "~/.job"
 PROJECTS = os.path.join(HOME, "projects")
 RUN = os.path.join(HOME, "run")
 ERRORS = os.path.join(HOME, "errors.log")
-RECENT = 86400                 # ended jobs are listed this long
-PRUNE = 7 * 86400              # and deleted after this
+CLOSE_TERMINAL = 86400         # an ended job's tmux window is closed after this; its files stay until `job rm`
+CURSOR_KEEP = 7 * 86400        # hook cursors of sessions not seen for this long are dropped
 EVENTS_MAX = 4 << 20           # rotate a project's events file past this size
 NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
 
@@ -276,14 +276,15 @@ def state_of(j):
     return "queued" if j.get("after") else "starting"
 
 
-def jobs(project=None, recent=RECENT):
-    """Jobs of one project dir (or all), live ones and those ended within `recent` seconds, newest first."""
+def jobs(project=None, recent=None):
+    """Jobs of one project dir (or all), newest first: every job until `job rm` deletes it; with `recent`, ended
+    jobs only if they ended within that many seconds (the status line)."""
     dirs = all_job_dirs() if project is None else [
         os.path.join(project, n) for n in _listdir(project) if os.path.isfile(os.path.join(project, n, "meta.json"))]
     now, out = time.time(), []
     for d in dirs:
         j = load(d)
-        if j["state"] in ENDED and j.get("ended") and now - j["ended"] > recent:
+        if recent is not None and j["state"] in ENDED and j.get("ended") and now - j["ended"] > recent:
             continue
         out.append(j)
     out.sort(key=lambda j: -(j.get("created") or 0))
