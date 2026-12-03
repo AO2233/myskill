@@ -9,7 +9,7 @@ Upper panel: jobs of every project, dependents under the job they wait for. Midd
 Lower: its facts (metrics, phase, urls), watches and latest events.
 
 Claude Code's own commands (foreground or background, not made jobs) are listed too, marked "claude", read-only:
-their output and progress, pause and stop; no terminal to type into (lib/harness.py).
+their output and progress, pause and stop; no terminal to type into (lib/harness.py). `f` hides them (remembered).
 """
 import os
 import re
@@ -28,6 +28,8 @@ from rich.text import Text  # noqa: E402
 from textual.app import App, ComposeResult  # noqa: E402
 from textual.containers import Horizontal, Vertical  # noqa: E402
 from textual.widgets import DataTable, Static  # noqa: E402
+
+HIDE_CLAUDE = os.path.join(core.HOME, "top-hide-claude")   # present: Claude Code's own commands are not listed
 
 JOB = os.path.join(HERE, "job")
 ACCENT, SKY, GREEN, YELLOW, RED = "#cba6f7", "#89dceb", "#a6e3a1", "#f9e2af", "#f38ba8"
@@ -124,7 +126,7 @@ class JobTop(App):
     #keys {{ width: auto; }}
     """
     BINDINGS = [("q", "quit", ""), ("p", "pause", ""), ("x", "stop", ""), ("r", "rerun", ""), ("e", "edit", ""),
-                ("c", "cancel", ""), ("d", "delete", ""), ("j", "down", ""),
+                ("c", "cancel", ""), ("d", "delete", ""), ("f", "claude", ""), ("j", "down", ""),
                 ("k", "up", "")]
     COLUMNS = (("", "st", 1), ("NAME", "name", 22), ("PROGRESS", "prog", 19), ("", "detail", 24),
                ("RATE", "rate", 10), ("ETA", "eta", 6), ("AGE", "age", 6), ("PROJECT", "proj", 14))
@@ -141,9 +143,10 @@ class JobTop(App):
             yield Static(id="keys")
 
     def on_mount(self):
-        self.lock = core.hold_lock("job-top")         # tells `job run` a window is open (None: another one is)
+        self.lock = core.hold_lock("job-top")         # one window at a time (None: another one is)
         self.rows, self.ids, self.tick, self.confirm, self.host = [], [], 0, 0, Host()
         self.claude = harness.Tasks()
+        self.hide_claude = os.path.exists(HIDE_CLAUDE)
         self.query_one("#jobs").border_title = "jobs"
         t = self.query_one(DataTable)
         for label, key, width in self.COLUMNS:
@@ -161,7 +164,7 @@ class JobTop(App):
 
     def fetch(self):
         try:
-            extra = self.claude.scan()
+            extra = [] if self.hide_claude else self.claude.scan()
         except OSError as e:                             # no /proc: no Claude Code rows, the jobs still show
             core.log_error("job-top claude tasks", e)
             extra = []
@@ -392,7 +395,7 @@ class JobTop(App):
         else:
             wide = self.size.width >= 110
             for k, d in (("enter", "terminal"), ("p", "pause"), ("x", "stop"), ("r", "rerun"), ("e", "edit watch"),
-                         ("c", "cancel"), ("d", "delete"), ("q", "quit")):
+                         ("c", "cancel"), ("d", "delete"), ("f", "show claude" if self.hide_claude else "hide claude"), ("q", "quit")):
                 t.append(k, style="bold")
                 t.append(f" {d}   " if wide else "  ", style=MUTED)
         self.query_one("#keys", Static).update(t)
@@ -497,6 +500,17 @@ class JobTop(App):
             self.flash("no watch on this job (job watch add NAME WATCH -m REGEX)")
             return
         self.job("watch", "edit", j["id"], ws[0]["name"], interactive=True)
+
+    def action_claude(self):
+        """Hide or show Claude Code's own commands; the choice is kept for the next `job top`."""
+        self.hide_claude = not self.hide_claude
+        if self.hide_claude:
+            os.makedirs(core.HOME, exist_ok=True)
+            open(HIDE_CLAUDE, "w").close()
+        elif os.path.exists(HIDE_CLAUDE):
+            os.remove(HIDE_CLAUDE)
+        self.show_keys()
+        self.load()
 
     def action_down(self):
         self.query_one(DataTable).action_cursor_down()

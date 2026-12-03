@@ -53,7 +53,7 @@ job run eval --after train:ok -- uv run eval.py    # queued: starts only if trai
 job wait train                                     # in the background; Claude is free meanwhile
 ```
 
-The `job top` window opens on your desktop:
+Run `job top` (or search **jobs** in the app launcher) to watch them:
 
 ```
 ╭─ jobs ─────────────────────────────────────────────────────────────────────────────────────────╮
@@ -89,7 +89,7 @@ Then one of these happens:
 
 | | |
 |---|---|
-| **You** | Watch in `job top` (opens by itself; also `job top`, or **jobs** in the app launcher). Enter a job's terminal to type, `p` pause, `x x` stop, `r` rerun. Get desktop notifications. |
+| **You** | Watch in `job top` (run `job top`, or **jobs** in the app launcher). Enter a job's terminal to type, `p` pause, `x x` stop, `r` rerun. Get desktop notifications. |
 | **Claude** | Four commands: `job run`, `job wait`, `job ls`, `job log` (below). The skill's `SKILL.md` tells it when and how. |
 | **Automatic** | Claude's background Bash commands, and foreground ones known to take long (installs, builds, downloads, `git clone`, training), become jobs even if Claude forgets to use `job`. Each new prompt tells Claude what changed with its jobs since its last turn. |
 
@@ -158,6 +158,7 @@ job run eval --after train:ok -- uv run eval.py         # queued; :fail, :any, o
 | `p` / `x x` / `r` / `c` | pause or resume / stop / rerun / cancel a queued job |
 | `d d` | delete an ended job (its files and log) |
 | `e` | edit the selected job's watch |
+| `f` | hide or show the **claude** rows (remembered) |
 | `q` | quit |
 
 Rows marked **◆ claude** are Claude Code's own commands, foreground or background, that did not become jobs (short
@@ -206,7 +207,6 @@ are not touched).
 - Linux, Python ≥ 3.11, tmux ≥ 3.2. A systemd user session for scopes (pause with the cgroup freezer); without one
   (`JOB_NO_SYSTEMD=1`) jobs run in their terminal's process group.
 - [`uv`](https://docs.astral.sh/uv/), for `job top`
-- `gnome-terminal` (or `JOB_TERMINAL="kitty --"` etc.) to open the window automatically
 - `gdbus`, for notifications
 - macOS / Windows: not yet, see [TODO.md](TODO.md)
 
@@ -215,8 +215,8 @@ are not touched).
 - Jobs end when you log out. `loginctl enable-linger` keeps them.
 - The job's terminal has the environment of whoever started it; pagers are off (`PAGER=cat`).
 - Jobs live on their own tmux socket: `tmux -L job attach` shows them all.
-- Settings: `JOB_STALL` (seconds without any activity before "stalled", default 180), `JOB_NO_WINDOW=1`,
-  `JOB_TERMINAL`, `JOB_HOME` (default `~/.job`), `JOB_NO_WRAP=1` (the hook leaves Claude's commands alone).
+- Settings: `JOB_STALL` (seconds without any activity before "stalled", default 180),
+  `JOB_HOME` (default `~/.job`), `JOB_NO_WRAP=1` (the hook leaves Claude's commands alone).
 
 ### Known limits
 

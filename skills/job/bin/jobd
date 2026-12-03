@@ -78,6 +78,8 @@ class Daemon:
                     self.observe(j, now, rx)
                 standing = standing or any(core.watch_live(w) for w in core.watches(d))
             except Exception as e:                  # one job's trouble must not stop the others
+                if not os.path.isdir(d):
+                    continue                        # `job rm` deleted it mid-scan: not an error
                 core.log_error(f"jobd {os.path.basename(d)}", e)
         for jid in list(self.tracks):
             if jid not in by_id:

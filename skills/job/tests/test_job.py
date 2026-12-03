@@ -32,7 +32,7 @@ class Env:
         self.sock = "job-test-" + secrets.token_hex(3)
         self.notes = os.path.join(self.tmp, "notify.log")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("JOB_") and k not in ("CLAUDECODE", "TMUX")}
-        self.env.update(JOB_HOME=self.home, JOB_TMUX_SOCKET=self.sock, JOB_NO_WINDOW="1", JOB_POLL="0.25",
+        self.env.update(JOB_HOME=self.home, JOB_TMUX_SOCKET=self.sock, JOB_POLL="0.25",
                         JOB_DAEMON_IDLE="60", JOB_NOTIFY_LOG=self.notes, JOB_STALL="30", SHELL="/bin/bash")
         self.env.update(extra)
         if not systemd:

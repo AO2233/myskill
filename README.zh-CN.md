@@ -48,7 +48,7 @@ job run eval --after train:ok -- uv run eval.py    # 排队：train 成功后才
 job wait train                                     # 放在后台；这期间 Claude 可以做别的
 ```
 
-你桌面上会弹出 `job top` 窗口：
+运行 `job top`（或在应用启动器里搜 **jobs**）查看：
 
 ```
 ╭─ jobs ─────────────────────────────────────────────────────────────────────────────────────────╮
@@ -79,7 +79,7 @@ job wait train                                     # 放在后台；这期间 Cl
 
 | | |
 |---|---|
-| **你** | 在 `job top` 里看（会自动打开；也可以运行 `job top`，或在应用启动器里搜 **jobs**）。按 Enter 进入 job 的终端打字，`p` 暂停，`x x` 停止，`r` 重跑。会收到桌面通知。 |
+| **你** | 在 `job top` 里看（运行 `job top`，或在应用启动器里搜 **jobs**）。按 Enter 进入 job 的终端打字，`p` 暂停，`x x` 停止，`r` 重跑。会收到桌面通知。 |
 | **Claude** | 四个命令：`job run`、`job wait`、`job ls`、`job log`（见下文）。skill 的 `SKILL.md` 告诉它何时、怎么用。 |
 | **自动发生** | 即使 Claude 忘了用 `job`，它的后台 Bash 命令，以及已知耗时的前台命令（安装、编译、下载、`git clone`、训练），也会自动变成 job。每次你发新消息时，Claude 会收到一行提示，说明自上一轮以来它的 job 有什么变化。 |
 
@@ -140,6 +140,7 @@ job run eval --after train:ok -- uv run eval.py         # 排队；也可以 :fa
 | `p` / `x x` / `r` / `c` | 暂停或继续 / 停止 / 重跑 / 取消排队中的 job |
 | `d d` | 删除已结束的 job（文件和日志） |
 | `e` | 编辑选中 job 的监视条件 |
+| `f` | 隐藏或显示 **claude** 行（会记住） |
 | `q` | 退出 |
 
 标着 **◆ claude** 的行，是没变成 job 的 Claude Code 自己的命令，前台、后台都算（短命令、按 ctrl+b 转到后台的命令、`sleep …` 循环）。它们跑满 3 秒后出现，显示输出和进度，结束后保留 10 分钟。这些行只读：`p` 和 `x x` 能暂停、停止它们，但没有终端可以打字。只有跑在 tmux 里的 job 才能输入。
@@ -177,7 +178,6 @@ line = subprocess.run(["python3", "-I", os.path.expanduser("~/.claude/skills/job
 
 - Linux、Python ≥ 3.11、tmux ≥ 3.2。有 systemd 用户会话时每个 job 跑在独立 scope 里（用 cgroup freezer 暂停）；没有时（`JOB_NO_SYSTEMD=1`）job 跑在其终端的进程组里。
 - [`uv`](https://docs.astral.sh/uv/)，`job top` 需要
-- `gnome-terminal`（或 `JOB_TERMINAL="kitty --"` 等），用于自动打开窗口
 - `gdbus`，用于桌面通知
 - macOS / Windows：暂不支持，见 [TODO.md](TODO.md)
 
@@ -186,7 +186,7 @@ line = subprocess.run(["python3", "-I", os.path.expanduser("~/.claude/skills/job
 - 退出登录时 job 会结束。运行 `loginctl enable-linger` 可以让它们继续跑。
 - job 的终端继承启动者的环境变量；分页器已关闭（`PAGER=cat`）。
 - 所有 job 在独立的 tmux socket 上：`tmux -L job attach` 能看到全部。
-- 设置项：`JOB_STALL`（多少秒没有任何活动算"卡住"，默认 180）、`JOB_NO_WINDOW=1`、`JOB_TERMINAL`、`JOB_HOME`（默认 `~/.job`）、`JOB_NO_WRAP=1`（hook 不再改写 Claude 的命令）。
+- 设置项：`JOB_STALL`（多少秒没有任何活动算"卡住"，默认 180）、`JOB_HOME`（默认 `~/.job`）、`JOB_NO_WRAP=1`（hook 不再改写 Claude 的命令）。
 
 ### 已知局限
 

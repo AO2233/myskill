@@ -30,13 +30,11 @@ else
   for t in job job-top; do
     ln -sfn "$skills/job/bin/$t" ~/.local/bin/$t && echo "linked ~/.local/bin/$t"
   done
-  if command -v gnome-terminal >/dev/null; then       # app launcher entry: search "jobs"
-    mkdir -p ~/.local/share/applications
-    printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=jobs' 'Comment=Live view of long-running jobs (job top)' \
-      "Exec=gnome-terminal --title=jobs --geometry=120x36 -- $HOME/.local/bin/job-top" 'Icon=utilities-system-monitor' \
-      'Terminal=false' 'Categories=System;Monitor;' 'Keywords=job;top;progress;download;' \
-      > ~/.local/share/applications/job-top.desktop && echo "added app launcher entry: jobs"
-  fi
+  mkdir -p ~/.local/share/applications                # app launcher entry: search "jobs" (default terminal)
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=jobs' 'Comment=Live view of long-running jobs (job top)' \
+    "Exec=$HOME/.local/bin/job-top" 'Icon=utilities-system-monitor' \
+    'Terminal=true' 'Categories=System;Monitor;' 'Keywords=job;top;progress;download;' \
+    > ~/.local/share/applications/job-top.desktop && echo "added app launcher entry: jobs"
   mode=add
 fi
 
@@ -71,7 +69,7 @@ print(("registered" if mode == "add" else "removed") + " job hooks in " + path)
 PY
 
 if [[ $mode == add ]]; then
-  for t in tmux systemd-run uv gnome-terminal gdbus; do
+  for t in tmux systemd-run uv gdbus; do
     command -v "$t" >/dev/null || echo "note: $t not found (see README: Requirements)"
   done
 fi

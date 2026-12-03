@@ -23,7 +23,6 @@ This file is written for an agent working **on the target machine**. Do the sect
 | `socket_rx()` | `ss -tinpH` bytes_received | network activity, for stall detection |
 | `ensure_daemon()` | `systemd-run --user` a unit, else a detached process | starts `jobd` and `job-notify` |
 | `notify()` | `gdbus` → org.freedesktop.Notifications | desktop notifications |
-| `bin/job` `ensure_window()` | `gnome-terminal` or `$JOB_TERMINAL` | opens the `job-top` window |
 | `bin/job-exec` | runs in the pane; `os.getpgrp()`, SIGHUP forwarding | the job's process group |
 | `bin/job-top` `Host.sample()` | `ip route`, `/proc/net/dev`, `/proc/stat`, `/proc/meminfo`, `nvidia-smi` | bottom bar readings |
 | `install.sh` | symlinks, `~/.local/bin/job{,-top}`, `.desktop` entry, hooks in `~/.claude/settings.json` | install |
@@ -48,7 +47,7 @@ Two options; pick **A** unless the user says otherwise.
 ### A. WSL2 (recommended, near zero code)
 
 - [ ] Document in README: enable systemd in WSL (`/etc/wsl.conf` → `[boot]\nsystemd=true`, then `wsl --shutdown`), install `tmux uv` inside WSL, run Claude Code **inside WSL**; then `install.sh` works as on Linux.
-- [ ] `notify()` and `ensure_window()` inside WSL: add a WSL branch (`WSL_DISTRO_NAME` in the environment): notify through `powershell.exe -NoProfile -Command` (a BurntToast toast or a `NotifyIcon` balloon); open `job-top` with `wt.exe -w 0 nt wsl.exe -d $WSL_DISTRO_NAME -- <job-top path>`.
+- [ ] `notify()` inside WSL: add a WSL branch (`WSL_DISTRO_NAME` in the environment): notify through `powershell.exe -NoProfile -Command` (a BurntToast toast or a `NotifyIcon` balloon).
 - [ ] Acceptance: the test suite and the macOS checks, inside WSL; notifications show on the Windows desktop.
 
 ### B. Native Windows (only if asked; large)
