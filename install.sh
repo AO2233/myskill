@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Link the skills into ~/.claude/skills, put `job` on PATH and register its Claude Code hooks.
+# Link the skills into ~/.claude/skills, put `job` and `job-top` on PATH and register job's Claude Code hooks.
 # Safe to re-run. Uninstall: ./install.sh --uninstall
 set -euo pipefail
 repo=$(cd "$(dirname "$0")" && pwd)
@@ -11,7 +11,9 @@ if [[ ${1:-} == --uninstall ]]; then
     n=$(basename "$d")
     [[ -L $skills/$n ]] && rm "$skills/$n" && echo "unlinked $skills/$n"
   done
-  [[ -L ~/.local/bin/job ]] && rm ~/.local/bin/job && echo "unlinked ~/.local/bin/job"
+  for t in job job-top; do
+    [[ -L ~/.local/bin/$t ]] && rm ~/.local/bin/$t && echo "unlinked ~/.local/bin/$t"
+  done
   rm -f ~/.local/share/applications/job-top.desktop
   mode=remove
 else
@@ -24,12 +26,14 @@ else
     fi
     ln -sfn "${d%/}" "$skills/$n" && echo "linked $skills/$n"
   done
-  chmod +x "$repo/skills/job/job.py"
-  ln -sf "$skills/job/job.py" ~/.local/bin/job && echo "linked ~/.local/bin/job"
+  chmod +x "$repo"/skills/job/bin/*
+  for t in job job-top; do
+    ln -sfn "$skills/job/bin/$t" ~/.local/bin/$t && echo "linked ~/.local/bin/$t"
+  done
   if command -v gnome-terminal >/dev/null; then       # app launcher entry: search "jobs"
     mkdir -p ~/.local/share/applications
     printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=jobs' 'Comment=Live view of long-running jobs (job top)' \
-      "Exec=gnome-terminal --title=jobs --geometry=112x32 -- $HOME/.local/bin/job top" 'Icon=utilities-system-monitor' \
+      "Exec=gnome-terminal --title=jobs --geometry=120x36 -- $HOME/.local/bin/job-top" 'Icon=utilities-system-monitor' \
       'Terminal=false' 'Categories=System;Monitor;' 'Keywords=job;top;progress;download;' \
       > ~/.local/share/applications/job-top.desktop && echo "added app launcher entry: jobs"
   fi
@@ -41,11 +45,12 @@ python3 - "$settings" "$mode" <<'PY'
 import json, os, sys
 path, mode = sys.argv[1], sys.argv[2]
 cfg = json.load(open(path)) if os.path.exists(path) else {}
-base = "python3 -I ~/.claude/skills/job/job.py hook "
+base = "python3 -I ~/.claude/skills/job/bin/job-hook "
+ours = (base, "python3 -I ~/.claude/skills/job/job.py hook ")      # the second: v1's hooks, replaced
 want = {"PreToolUse": ("Bash", "pre"), "SessionStart": (None, "session"), "UserPromptSubmit": (None, "prompt")}
 hooks = cfg.setdefault("hooks", {})
 for event, (matcher, arg) in want.items():
-    groups = [g for g in hooks.get(event, []) if not any(h.get("command", "").startswith(base) for h in g.get("hooks", []))]
+    groups = [g for g in hooks.get(event, []) if not any(h.get("command", "").startswith(ours) for h in g.get("hooks", []))]
     if mode == "add":
         g = {"hooks": [{"type": "command", "command": base + arg, "timeout": 10}]}
         if matcher:
@@ -66,7 +71,7 @@ print(("registered" if mode == "add" else "removed") + " job hooks in " + path)
 PY
 
 if [[ $mode == add ]]; then
-  for t in systemd-run uv aria2c gnome-terminal gdbus; do
+  for t in tmux systemd-run uv gnome-terminal gdbus; do
     command -v "$t" >/dev/null || echo "note: $t not found (see README: Requirements)"
   done
 fi

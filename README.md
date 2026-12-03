@@ -4,7 +4,7 @@ Claude Code skills I use.
 
 | Skill | What it does |
 |---|---|
-| [`job`](skills/job) | Long-running commands in tmux + systemd: live progress for you and for Claude, a real terminal you can step into, notifications, a shared download queue |
+| [`job`](skills/job) | Long-running commands in tmux terminals you and Claude share: Claude is woken when one ends, asks or stalls; progress for any tool; conditions and dependencies you can see and edit |
 
 ## Install
 
@@ -16,7 +16,7 @@ git clone https://github.com/AO2233/myskill ~/Project/myskill
 `install.sh`:
 
 - links each `skills/<name>` to `~/.claude/skills/<name>`;
-- links `~/.local/bin/job`;
+- links `~/.local/bin/job` and `~/.local/bin/job-top`;
 - adds three hooks to `~/.claude/settings.json` and leaves your other settings alone.
 
 Start a new Claude Code session afterwards.
@@ -25,130 +25,122 @@ Start a new Claude Code session afterwards.
 
 ## job
 
-Claude often starts work that takes minutes or hours: model downloads, `uv sync`, builds, training runs, dev servers. Run as plain background shells, those jobs have three problems:
-
-- you can't see them;
-- they die with the session;
-- Claude loses track of them after context compaction.
-
-`job` is a thin layer over tools that already do the hard parts — **systemd** (lifetime, pause, resources), **tmux** (real terminals you can step into), **aria2** (downloads) — plus the part nothing else does: understanding progress and talking to Claude. Every job shows up everywhere:
+Claude often starts work that takes minutes or hours: training, builds, installs, downloads, servers. As plain background shells they are invisible to you, die with the session, and Claude learns about their end only if its harness happens to tell it. `job` runs each one in a real terminal (a tmux window) that you and Claude share, and gives Claude one command, `job wait`, that wakes it when the job needs it.
 
 ```
-╭─ jobs ──────────────────────────────────────────────────────────────────────────────────╮
-│    NAME            PROGRESS                                          RATE    ETA    AGE  │
-│ ●  gpt2-weights    ━━━━━━━━━━━━━━━━━━  95%  499.0 MB / 522.7 MB    8.6 MB/s    2s  1m34s │
-│ ●  train-lora      ━━━━━━            32%  190/600                           6m50s  1m34s │
-│ ●  build-llama     ━━━━━━━━           40%  95/240                            2m25s  1m34s │
-│ ●  comfyui         running                Serving HTTP on 0.0.0.0 port 8189        1m34s │
-│ ‖  render-batch    paused                 frame 2/500 written                      1m34s │
-│ ?  apt-upgrade     needs input            enter to answer                           3m2s │
-│ ✗  unit-tests      exit 1                 FAILED tests/test_io.py::test_roundtrip   1m28s │
-│ ✓  tokenizer       done in 2s                                                      1m29s │
-╰──────────────────────────────────────────────────── 5 running · 1 paused · 1 failed ─╯
-╭─ train-lora ─────────────────────────────────────────────────────────────────────────────╮
-│ Epoch 2/3:  32%|██████      | 192/600 [03:12<06:48, 2.0it/s, loss=0.342]                │
-╰──────────────────── enter  open terminal  ·  python3 train.py · ~/Project/lora ─────────╯
- ↓ 8.8 MB/s   cpu 3%   gpu 3% · 0%   mem 6/31G      ↑↓ select  enter terminal  p pause  x stop  q quit
+╭─ jobs ─────────────────────────────────────────────────────────────────────────────────────────╮
+│    NAME            PROGRESS                                          RATE    ETA    AGE  PROJECT │
+│ ●  train-lora      ━━━━━━            32%  190/600 steps            2.0/s  3m25s  1m34s  lora    │
+│ ○  └ eval          queued                 after train-lora:ok                    1m30s  lora    │
+│ ●  model-dl        ━━━━━━━━━━━━━━━━━━ 95%  499.0 MB / 522.7 MB   8.6 MB/s    2s  1m34s  models  │
+│ ?  apt-upgrade     needs input            enter to answer                         3m2s  ~       │
+│ ✗  unit-tests      exit 1                 FAILED tests/test_io.py::test_roundtrip 1m28s  app     │
+╰──────────────────────────────────────────────────────── 2 running · 1 queued · 1 asking · 1 failed ─╯
+╭─ train-lora ─────────────────────────────────────────────────────────────────────────────────────╮
+│ Epoch 2/3:  32%|██████      | 192/600 [03:12<06:48, 2.0it/s, loss=0.342]                        │
+╰───────────────────────── enter  open terminal  ·  uv run train.py · ~/Project/lora ──────────────╯
+│ loss      █▇▆▅▄▄▃▃▂▂▂▁ 0.342                                                                       │
+│ watch     nan: -m 'nan|Traceback' → notify (user)                                                  │
+│ 14:02:11 agent  started                                                                            │
 ```
+
+### For Claude
+
+Four commands; `SKILL.md` has the details.
+
+```bash
+job run NAME [--] CMD...            # start in this directory; returns at once
+job wait NAME [-m RE] [-i S] [-t S] # block until it ends, asks for input, stalls, or prints RE
+job ls                              # this project's jobs
+job log NAME [-n N]                 # output numbered like cat -n
+```
+
+`job wait` exits with the command's own status when it ended, 124 when a time limit passed or the job asks or stalled, 125 when the job is gone, 126 when you acted on it; the first line of its report says which.
 
 ### What happens automatically
 
-You don't need to do anything for these.
-
 | Where | What you get |
 |---|---|
-| Claude's Bash | Every `run_in_background` command, and every foreground command known to take long (installs, builds, downloads, `git clone`, training), is rewritten into `job run`. Its description becomes the job name. Claude still gets the output and exit code, and a Bash timeout only kills the follower, not the job. |
-| `job top` window | Opens by itself when a job starts and no window is open. One window, shared by all sessions. Closed it? Run `job top` in any terminal, or search **jobs** in your app launcher. |
-| Claude Code status line | One colored line: `● train-lora 41% 5m56s · ✗ unit-tests failed (exit 1)`. Needs a one-line hook-up, see below. |
-| Claude's context | Every prompt gets `Live job status: …`. New and compacted sessions get the jobs still running, so Claude answers "how far along?" from facts. |
-| Questions | A job waiting at `[Y/n]`, `(yes/no)`, `password:` or a line ending in `?` shows a yellow `?` "needs input" within 5 s and sends a notification. Answer it by selecting it in `job top` and pressing Enter, or with `job send ID y`. |
-| Desktop notifications | Sent when a job is done, failed (with the error line), needs input, or stalled. Stalled means no output, CPU, disk or network for 3 minutes; servers are exempt. |
+| Claude's Bash | Every `run_in_background` command, and every foreground command known to take long (installs, builds, downloads, `git clone`, training), becomes `job run -f`. Its description becomes the job name. Claude still gets the output and exit status; a Bash timeout only stops following. `JOB_NO_WRAP=1` turns this off. |
+| Claude's context | A new or compacted session gets the jobs still running in its project. Each prompt gets one line, only when something changed: jobs that ended, ask or stalled, and what *you* did to them. |
+| `job top` | Opens by itself when a job starts and none is open. Or run `job-top`, or search **jobs** in the app launcher. |
+| Notifications | When a job is done, failed (with the error line), asks for input, stalls, is lost, or a watch with action `notify` fires. |
 
-### Commands
+### You and Claude, both ways
+
+Everything either of you does is an event in the project's `events` file, with who did it. When you pause, stop or type into a job, or edit the condition Claude's `job wait` is waiting on, that `job wait` returns at once (status 126) and says what you did. In `job top` you see Claude's actions next to the job.
+
+### Progress, the same way for every tool
+
+No tool gets special code. Progress is a series of samples `(done, total, unit)`; the fraction, rate, ETA and stall detection follow from them the same way for every job. Samples come from, in order:
+
+1. **What the program says**: `::job progress 3 10 files`, `::job metric loss 0.31`, `::job phase eval`, `::job eta 5m` lines in its output (`job help report`). Scripts Claude writes can print these.
+2. **Ordinary output**: `42%`, `400MiB/1.0GiB`, `step 192/600`, `ETA 3:12`, which covers tqdm, aria2, curl, wget, pip, cargo, most build tools.
+3. **A probe**: any program that reads the output and prints `::job` lines (`job help probe`).
+
+A download is an ordinary job: `job run dl -- aria2c -c -x16 URL`.
+
+### Watches and dependencies
 
 ```bash
-job run -n NAME -- CMD...        # run and follow the output; -d returns at once
-job get URL... [-d DIR] [-o FILE] [--header H] [--detach]   # download through the shared queue
-job ls [--json]                  # state, progress, ETA, last output line
-job top                          # the live window
-job log ID [-n 40] [-f]          # cleaned output (no colors, \r redraws collapsed)
-job wait ID [--timeout S]        # exit 0 done · job's code failed · 2 stalled · 124 timeout
-job pause|resume|stop ID         # ID can be a unique prefix or the job name
-job send ID [TEXT]               # type TEXT + Enter into the job's terminal; --raw: no Enter, '\x03' = Ctrl-C
-job attach ID                    # open the job's terminal (tmux); ctrl-b d to leave
-job rerun ID [-- CMD]            # run it again in the same dir, optionally with a new command
+job watch add train nan -m 'nan|Traceback'              # notify when it shows up
+job watch add train guard -m 'loss=nan' --action stop   # or stop the job
+job watch ls train                                      # including Claude's `job wait` conditions
+job watch edit train guard -m 'nan'                     # or in $EDITOR without options; `e` in job top
+job run --after train:ok eval -- uv run eval.py         # queued; :fail, :any, or train@WATCH
 ```
 
-In `job top`:
+### job top
 
 | Key | Action |
 |---|---|
 | `↑` `↓` / `j` `k` | select a job |
-| `Enter` | open the job's real terminal full screen (it's a tmux window): answer `[Y/n]`, type a password, press Ctrl-C, scroll back. `Ctrl-b d` comes back to the list |
-| `p` | pause or resume |
-| `x` `x` | stop (press twice) |
-| `r` | rerun an ended job |
+| `Enter` | open the job's terminal (answer a prompt, type a password, Ctrl-C); `Ctrl-b d` comes back |
+| `p` / `x x` / `r` / `c` | pause or resume / stop / rerun / cancel a queued job |
+| `e` | edit the selected job's watch |
 | `q` | quit |
-
-Examples:
-
-```bash
-job run -n llama-build -- cmake --build build -j16
-job run -d -n comfyui -- python main.py --port 8188     # a server: detach, check with job ls
-job get https://huggingface.co/org/model/resolve/main/model.safetensors -d ~/models
-job wait llama-build && echo built
-```
-
-### Downloads: `job get`
-
-Every `job get` goes through one shared aria2 daemon (`jobd-aria2`, RPC on localhost only, secret stored with mode 0600):
-
-- **Exact progress.** Bytes, speed and ETA come straight from aria2, not guessed from the output.
-- **Resume.** An interrupted download picks up where it stopped.
-- **No duplicates.** If the file already exists, or is already queued, it is not fetched again.
-- **Gets out of the way.** The daemon exits after 10 minutes with nothing queued.
-
-When Claude reaches for `aria2c`/`wget`/`curl -o` directly, the hook reminds it to use `job get`.
 
 ### Status line
 
-To show jobs in your own status line script, append the output of `status_line()`:
+`job-hook statusline` prints one colored line (or nothing). In your status line script:
 
 ```python
-import importlib.util, os
-spec = importlib.util.spec_from_file_location("job", os.path.expanduser("~/.claude/skills/job/job.py"))
-job = importlib.util.module_from_spec(spec); spec.loader.exec_module(job)
-print(job.status_line())          # "" when nothing is going on
+import subprocess, os
+line = subprocess.run(["python3", "-I", os.path.expanduser("~/.claude/skills/job/bin/job-hook"), "statusline"],
+                      capture_output=True, text=True, timeout=3).stdout.strip()
 ```
 
 Set `"refreshInterval": 10` on `statusLine` in `settings.json` so it keeps moving while Claude is idle.
 
-### How it works
+### How it is built
 
-- **Running.** One tmux server (socket `job`) runs as the systemd user unit `jobd-tmux`, so no terminal window owns it. `job run` opens a tmux window per job; in it the command runs in its own systemd scope, `job-<id>.scope`. Tools see a real terminal and draw real progress bars. tmux `pipe-pane` copies the output to `~/.local/state/job/<id>/out.log`.
-- **Progress** comes from, in order:
-  1. aria2 (RPC or control files);
-  2. `%`, `a / b MB` and `[N/M]` / `step N/M` in the output;
-  3. the rate of change, for the ETA.
-- **Terminal.** `job top` mirrors the selected window with `tmux capture-pane`; Enter attaches to it. Ended jobs keep their window for a day, so the final screen stays readable.
-- **Pause and resume** use the systemd freezer on the job's scope. Stop ends the scope.
-- **State** lives in `~/.local/state/job/`. Ended jobs are listed for a day and deleted after 7.
-- **Code.**
-  - `job.py` is stdlib only.
-  - `top.py` uses [Textual](https://textual.textualize.io/) and runs through `uv run --script`, so nothing is installed globally.
+Small programs, one job each, sharing files rather than state in memory; each file has exactly one writer ([DESIGN.md](skills/job/DESIGN.md)).
+
+| Program | Does |
+|---|---|
+| `job` | the command line, for you and Claude |
+| `job-exec` | runs in the job's terminal: the command in its own systemd scope, output to `out.log`, the end to `exit.json` |
+| `jobd` | works out progress, asking, stalled, evaluates watches, starts queued jobs; the only writer of `status.json` |
+| `job-notify` | desktop notifications from the events |
+| `job-hook` | the Claude Code hooks and the status line |
+| `job-top` | the live view; every action in it is a `job` command |
+
+`jobd` and `job-notify` start when needed and exit after 10 minutes with nothing to do, or when their code changes (an upgrade). Files live in `~/.job/projects/<project path with / as ->/`: `events`, and per job `meta.json`, `out.log`, `run.json`, `exit.json`, `status.json`, `watch/`. Ended jobs are listed for a day and deleted after a week. Errors caught by hooks and daemons go to `~/.job/errors.log`, and `job ls`, `job top` and the status line point at it.
+
+Tests: `python3 -m unittest discover -s skills/job/tests` (about 90 s; private `JOB_HOME` and tmux server, your jobs are not touched).
 
 ### Requirements
 
-- Linux with a systemd user session, Python ≥ 3.11 and tmux ≥ 3.2 (macOS / Windows: not yet, see [TODO.md](TODO.md))
+- Linux, Python ≥ 3.11, tmux ≥ 3.2. A systemd user session for scopes (pause with the cgroup freezer); without one (`JOB_NO_SYSTEMD=1`) jobs run in their terminal's process group.
 - [`uv`](https://docs.astral.sh/uv/), for `job top`
-- `aria2c`, for `job get`
-- `gnome-terminal`, to open the window automatically. Otherwise run `job top` yourself.
+- `gnome-terminal` (or `JOB_TERMINAL="kitty --"` etc.) to open the window automatically
 - `gdbus`, for notifications
+- macOS / Windows: not yet, see [TODO.md](TODO.md)
 
 ### Good to know
 
-- Jobs end when you log out. Run `loginctl enable-linger` if you want them to survive.
-- Pagers are off inside jobs (`PAGER=cat`, `GIT_PAGER=cat`, `SYSTEMD_PAGER=cat`), so `git log` or `systemctl status` can't sit waiting for a key.
-- Already a tmux user? Jobs live on their own socket: `tmux -L job attach` shows them all. Non-interactive flags (`-y`, `--yes`) are still the easier path than answering prompts.
-- Stopping Claude's background task only stops following the output. The job keeps running; use `job stop` to end it.
-- Leave a window without spawning one: `JOB_NO_WINDOW=1`. Change the stall threshold: `JOB_STALL=600` (seconds).
+- Jobs end when you log out. `loginctl enable-linger` keeps them.
+- The job's terminal has the environment of whoever started it; pagers are off (`PAGER=cat`).
+- Jobs live on their own tmux socket: `tmux -L job attach` shows them all.
+- Settings: `JOB_STALL` (seconds without any activity before "stalled", default 180), `JOB_NO_WINDOW=1`, `JOB_TERMINAL`, `JOB_HOME` (default `~/.job`).
+- Upgrading from v1: nothing carries over. `~/.local/state/job/` can be deleted.
