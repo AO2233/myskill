@@ -32,7 +32,7 @@ Non-goals: macOS/Windows (TODO.md stays; Linux-only calls are kept in one module
 | `job` | CLI for people and agents: `run ls log wait send stop pause resume cancel rerun attach watch help` | `meta.json`, `env.json` (once, at creation), `watch/*.json`, `stop.json`, appends to `events` |
 | `job-exec` | runs inside the job's tmux pane: systemd scope, pipe-pane to `out.log`, records the end | `run.json`, `exit.json`, appends `ended` |
 | `jobd` | daemon (user unit `jobd`): activity, progress, asking, stalled; evaluates watches; starts queued jobs whose dependencies are met; closes the terminals of jobs ended a day ago (never deletes a job) | `status.json`, appends to `events` |
-| `job-top` | TUI (`job top` execs it; separate only for its Textual dependency); every action on a job is a `job` command; also lists Claude Code's own commands read-only (`lib/harness.py`) | nothing |
+| `job-top` | TUI (`job top` execs it; separate only for its Textual dependency); every action on a job is a `job` command; also lists Claude Code's own commands read-only (`lib/harness.py`), hidden with `f`; never opened by `job run` | nothing |
 | `job-hook` | Claude Code adapter: `pre`, `session`, `prompt`, `statusline` | nothing |
 | `job-notify` | follows `events`, sends desktop notifications | nothing |
 
