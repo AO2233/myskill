@@ -1,0 +1,434 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["textual>=8,<9"]
+# ///
+"""job top: every job, live. Reads job files; every action is a `job` command run as the user.
+
+Upper panel: jobs of every project, dependents under the job they wait for. Middle: the selected job's terminal.
+Lower: its facts (metrics, phase, urls), watches and latest events.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
+import backend  # noqa: E402
+import jobcore as core  # noqa: E402
+from rich.text import Text  # noqa: E402
+from textual.app import App, ComposeResult  # noqa: E402
+from textual.containers import Horizontal, Vertical  # noqa: E402
+from textual.widgets import DataTable, Static  # noqa: E402
+
+JOB = os.path.join(HERE, "job")
+ACCENT, SKY, GREEN, YELLOW, RED = "#cba6f7", "#89dceb", "#a6e3a1", "#f9e2af", "#f38ba8"
+MUTED, TRACK = "bright_black", "#45475a"
+PULSE = ["#cba6f7", "#b896e0", "#a487c9", "#9078b2", "#a487c9", "#b896e0"]
+SPARK = "▁▂▃▄▅▆▇█"
+STATE_STYLE = {"queued": MUTED, "starting": MUTED, "paused": YELLOW, "done": GREEN, "failed": RED, "stopped": MUTED,
+               "cancelled": MUTED, "lost": RED, "broken": RED}
+
+
+def bar(frac, width=14):
+    a, b = (0xcb, 0xa6, 0xf7), (0x89, 0xdc, 0xeb)
+    full, t = int(frac * width), Text()
+    for i in range(width):
+        if i < full:
+            k = i / max(width - 1, 1)
+            t.append("━", style=GREEN if frac >= 1 else "#%02x%02x%02x" % tuple(round(a[j] + (b[j] - a[j]) * k) for j in range(3)))
+        else:
+            t.append("━", style=TRACK)
+    return t
+
+
+def spark(values, width=24):
+    vals = values[-width:]
+    lo, hi = min(vals), max(vals)
+    return "".join(SPARK[int((v - lo) / (hi - lo) * 7) if hi > lo else 3] for v in vals)
+
+
+def tree(jobs):
+    """Jobs in display order with their depth: a queued job right under the job it waits for."""
+    by_id, kids, roots = {j["id"]: j for j in jobs}, {}, []
+    for j in sorted(jobs, key=lambda j: (j["state"] not in core.LIVE, -(j.get("created") or 0))):
+        parents = [a["job"] for a in j.get("after") or [] if a["job"] in by_id]
+        (kids.setdefault(parents[0], []) if parents else roots).append(j)
+    out = []
+
+    def walk(j, depth):
+        out.append((j, depth))
+        for k in kids.get(j["id"], []):
+            walk(k, depth + 1)
+    for r in roots:
+        walk(r, 0)
+    return out
+
+
+class Host:
+    """Machine readings for the bottom bar."""
+
+    def __init__(self):
+        self.prev_net = self.prev_cpu = self.t = None
+
+    def sample(self):
+        now, out = time.time(), {}
+        dt = now - self.t if self.t else None
+        self.t = now
+        try:
+            iface = re.search(r"dev (\S+)", subprocess.run(["ip", "route", "get", "1.1.1.1"], capture_output=True,
+                                                           text=True).stdout).group(1)
+            rx = next(int(l.split(":", 1)[1].split()[0]) for l in open("/proc/net/dev") if l.strip().startswith(iface + ":"))
+            if self.prev_net is not None and dt:
+                out["net"] = (rx - self.prev_net) / dt
+            self.prev_net = rx
+        except (AttributeError, OSError, StopIteration, ValueError):
+            pass                                         # offline or no /proc/net: no network reading
+        v = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+        cpu = (sum(v), v[3] + v[4])
+        if self.prev_cpu and cpu[0] > self.prev_cpu[0]:
+            out["cpu"] = 1 - (cpu[1] - self.prev_cpu[1]) / (cpu[0] - self.prev_cpu[0])
+        self.prev_cpu = cpu
+        if shutil.which("nvidia-smi"):
+            r = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True)
+            out["gpu"] = [line.strip() for line in r.stdout.strip().splitlines()]
+        mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
+        out["mem"] = f"{(mem['MemTotal'] - mem['MemAvailable']) / 1024**2:.0f}/{mem['MemTotal'] / 1024**2:.0f}G"
+        return out
+
+
+class JobTop(App):
+    TITLE = "jobs"
+    CSS = f"""
+    Screen {{ background: ansi_default; }}
+    #jobs {{ border: round {ACCENT}; border-title-color: {ACCENT}; border-title-style: bold;
+             border-subtitle-color: ansi_bright_black; height: auto; max-height: 50%; padding: 0 1; background: ansi_default; }}
+    #out {{ border: round ansi_bright_black; border-title-style: bold; border-subtitle-color: ansi_bright_black;
+            height: 1fr; padding: 0 1; background: ansi_default; }}
+    #info {{ border: round ansi_bright_black; height: auto; max-height: 12; padding: 0 1; background: ansi_default; }}
+    DataTable, DataTable:focus {{ background: ansi_default; background-tint: 0%; height: auto; scrollbar-size: 0 0; }}
+    DataTable > .datatable--header {{ background: ansi_default; color: ansi_bright_black; text-style: none; }}
+    DataTable > .datatable--cursor {{ background: #313244; text-style: none; }}
+    DataTable > .datatable--hover {{ background: ansi_default; }}
+    #bar {{ height: 1; padding: 0 1; background: ansi_default; }}
+    #vitals {{ width: 1fr; }}
+    #keys {{ width: auto; }}
+    """
+    BINDINGS = [("q", "quit", ""), ("p", "pause", ""), ("x", "stop", ""), ("r", "rerun", ""), ("e", "edit", ""),
+                ("c", "cancel", ""), ("j", "down", ""), ("k", "up", "")]
+    COLUMNS = (("", "st", 1), ("NAME", "name", 22), ("PROGRESS", "prog", 19), ("", "detail", 24),
+               ("RATE", "rate", 10), ("ETA", "eta", 6), ("AGE", "age", 6), ("PROJECT", "proj", 14))
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="jobs"):
+            yield DataTable(cursor_type="row", cell_padding=1, cursor_foreground_priority="renderable")
+        with Vertical(id="out"):
+            yield Static(id="log")
+        with Vertical(id="info"):
+            yield Static(id="facts")
+        with Horizontal(id="bar"):
+            yield Static(id="vitals")
+            yield Static(id="keys")
+
+    def on_mount(self):
+        self.lock = core.hold_lock("job-top")         # tells `job run` a window is open (None: another one is)
+        self.rows, self.ids, self.tick, self.confirm, self.host = [], [], 0, 0, Host()
+        self.query_one("#jobs").border_title = "jobs"
+        t = self.query_one(DataTable)
+        for label, key, width in self.COLUMNS:
+            t.add_column(Text(label, justify="right" if key in ("rate", "eta", "age") else "left"), key=key, width=width)
+        self.show_keys()
+        self.on_resize(None)
+        self.load()
+        self.set_interval(2, self.load)
+        self.set_interval(0.15, self.pulse)
+        self.set_interval(0.5, self.show_selected)
+
+    # ---------------------------------------------------------- data
+    def load(self):
+        self.run_worker(self.fetch, thread=True, exclusive=True)
+
+    def fetch(self):
+        rows, vitals = tree(core.jobs(None)), self.host.sample()
+        self.call_from_thread(self.apply, rows, vitals)
+
+    def apply(self, rows, vitals):
+        t, selected = self.query_one(DataTable), self.selected()
+        self.rows = rows
+        ids = [j["id"] for j, _ in rows]
+        if ids != self.ids:
+            t.clear()
+            for j, depth in rows:
+                t.add_row(*self.cells(j, depth), key=j["id"])
+            self.ids = ids
+            if selected and selected["id"] in ids:
+                t.move_cursor(row=ids.index(selected["id"]))
+        else:
+            for j, depth in rows:
+                for (_, key, _), value in zip(self.COLUMNS, self.cells(j, depth)):
+                    t.update_cell(j["id"], key, value)
+        counts = {}
+        for j, _ in rows:
+            s = "asking" if j["status"].get("asking") else "stalled" if j["status"].get("stalled") else j["state"]
+            counts[s] = counts.get(s, 0) + 1
+        sub = [f"{counts[s]} {s}" for s in ("running", "queued", "paused", "asking", "stalled", "failed") if counts.get(s)]
+        if core.recent_errors(time.time() - 600):
+            sub.append(f"errors: {core.home(core.ERRORS)}")
+        self.query_one("#jobs").border_subtitle = " · ".join(sub)
+        self.show_vitals(vitals)
+        self.show_selected()
+
+    def selected(self):
+        t = self.query_one(DataTable)
+        return self.rows[t.cursor_row][0] if self.rows and 0 <= t.cursor_row < len(self.rows) else None
+
+    # ---------------------------------------------------------- rendering
+    def glyph(self, j):
+        st = j["status"]
+        if j["state"] == "running" and st.get("asking"):
+            return Text("?", style=f"bold {YELLOW}")
+        if j["state"] == "running" and st.get("stalled"):
+            return Text("!", style=f"bold {YELLOW}")
+        if j["state"] == "running":
+            return Text("●", style=PULSE[self.tick % len(PULSE)])
+        return Text(core.GLYPH[j["state"]], style=STATE_STYLE[j["state"]])
+
+    def cells(self, j, depth):
+        now, s, st = time.time(), j["state"], j["status"]
+        p = st.get("progress")
+        name = Text(("  " * (depth - 1) + "└ " if depth else "") + j["name"], style=MUTED if s in ("done", "stopped", "cancelled") else "")
+        detail, rate, eta = Text(""), Text(""), Text("")
+        if s == "done":
+            prog = Text(f"done in {core.dur(j['ended'] - j['started']) if j.get('started') else '?'}", style=GREEN)
+        elif s == "failed":
+            prog = Text(core.exit_words(j["exit"]), style=RED)
+            detail = Text(j["exit"].get("error") or "", style=RED)
+        elif s in ("stopped", "cancelled", "lost", "broken"):
+            prog = Text(s, style=STATE_STYLE[s])
+            detail = Text(st.get("error") or j.get("error") or "", style=MUTED)
+        elif s == "queued":
+            prog = Text("queued", style=MUTED)
+            detail = Text("after " + ", ".join(core.dep_words(a) for a in j.get("after", [])), style=MUTED)
+        elif p and p.get("frac") is not None:
+            prog = bar(p["frac"]) + Text(f" {p['frac'] * 100:3.0f}%", style="bold")
+            detail = Text(st.get("phase") or p.get("detail") or "", style=MUTED)
+        else:
+            prog = Text(s, style=MUTED)
+            detail = Text(st.get("phase") or (p or {}).get("detail") or core.last_line(j), style=MUTED)
+        if s == "running" and st.get("stalled"):
+            detail = Text("stalled", style=YELLOW)
+        if s == "running" and st.get("asking"):
+            prog, detail = Text("needs input", style=f"bold {YELLOW}"), Text("enter to answer", style=YELLOW)
+        if s in ("running", "paused"):
+            if st.get("rate") and p and p.get("unit") == "B":
+                rate = Text(f"{core.human(st['rate'])}/s", style=SKY, justify="right")
+            elif st.get("rate") and p:
+                rate = Text(f"{st['rate']:.2g}/s", style=SKY, justify="right")
+            if st.get("eta") and s == "running":
+                eta = Text(core.dur(st["eta"]), style=YELLOW, justify="right")
+        ended = s in core.ENDED and j.get("ended")
+        age = Text(core.dur(now - j["ended"]) if ended else core.dur(now - (j.get("started") or j.get("created") or now)),
+                   style=MUTED, justify="right")
+        proj = Text(os.path.basename(j.get("cwd", "")) or "/", style=MUTED)
+        return self.glyph(j), name, prog, detail, rate, eta, age, proj
+
+    def pulse(self):
+        self.tick += 1
+        t = self.query_one(DataTable)
+        for j, _ in self.rows:
+            if j["state"] == "running" and not j["status"].get("stalled") and j["id"] in self.ids:
+                t.update_cell(j["id"], "st", self.glyph(j))
+
+    def show_selected(self):
+        out, log, facts = self.query_one("#out"), self.query_one("#log", Static), self.query_one("#facts", Static)
+        j = self.selected()
+        if not j:
+            out.border_title = out.border_subtitle = ""
+            log.update(Text("\n  no jobs   ·   job run NAME -- CMD", style=MUTED))
+            facts.update("")
+            return
+        room = max(1, out.size.height - 2)
+        pane = (j.get("run") or {}).get("pane")
+        screen = backend.capture(pane) if j["state"] in ("running", "paused") else None
+        if screen is not None:
+            rows = screen.rstrip("\n").split("\n")
+            while rows and not core.ANSI.sub("", rows[-1]).strip():
+                rows.pop()
+            text = Text.from_ansi("\n".join(rows[-room:]), no_wrap=True, overflow="crop")
+        else:
+            rows = [l for l in core.log_tail(j["dir"], 32768) if l.strip()]
+            text = Text("\n".join(rows[-room:]), no_wrap=True, overflow="crop")
+        log.update(text)
+        out.border_title = j["name"]
+        out.border_subtitle = ("enter  open terminal  ·  " if screen is not None else "") + \
+            f"{j.get('cmd', '')[:70]}  ·  {core.home(j.get('cwd', ''))}"
+        facts.update(self.facts_text(j))
+
+    def facts_text(self, j):
+        st, t = j["status"], Text()
+        for name, hist in (st.get("metrics") or {}).items():
+            vals = [v for _, v in hist]
+            t.append(f"{name:<10}", style=MUTED)
+            t.append(spark(vals), style=SKY)
+            t.append(f" {vals[-1]:g}\n")
+        for key in ("urls", "artifacts"):
+            for v in st.get(key) or []:
+                t.append(f"{key[:-1]:<10}", style=MUTED)
+                t.append(f"{v}\n")
+        fired = st.get("watches_fired", {})
+        for w in core.watches(j["dir"]):
+            if not core.watch_live(w):
+                continue
+            t.append("watch     ", style=MUTED)
+            t.append(core.watch_words(w), style=YELLOW if w["name"] in fired else "")
+            t.append("  (fired)\n" if w["name"] in fired else "\n", style=MUTED)
+        events = [e for e in self.events(j) if e.get("job") == j["id"]][-4:]
+        for e in events:
+            d = e.get("detail") or {}
+            t.append(time.strftime("%H:%M:%S ", time.localtime(e["t"])), style=MUTED)
+            t.append(f"{e['actor']:<6} {e['action']}", style=ACCENT if e["actor"] == "agent" else "")
+            extra = d.get("change") or d.get("text") or d.get("error") or d.get("words") or ""
+            t.append(f"  {extra[:90]}\n" if extra else "\n", style=MUTED)
+        return t if t else Text("no metrics, watches or events", style=MUTED)
+
+    def events(self, j):
+        path = core.events_path(j["project"])
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 65536))
+                lines = f.read().split(b"\n")[1:]
+        except FileNotFoundError:
+            return []
+        out = []
+        for line in lines:
+            try:
+                out.append(__import__("json").loads(line))
+            except ValueError:
+                pass
+        return out
+
+    def show_vitals(self, v):
+        t = Text()
+
+        def item(label, value):
+            if t:
+                t.append("   ")
+            t.append(label + " ", style=MUTED)
+            t.append(value)
+        if "net" in v:
+            t.append("↓ ", style=SKY)
+            t.append(f"{core.human(v['net'])}/s")
+        if "cpu" in v:
+            item("cpu", f"{v['cpu'] * 100:.0f}%")
+        if v.get("gpu"):
+            item("gpu", " · ".join(f"{u}%" for u in v["gpu"]))
+        item("mem", v["mem"])
+        self.query_one("#vitals", Static).update(t)
+
+    def flash(self, msg):
+        self.show_keys(msg)
+        self.set_timer(3, self.show_keys)
+
+    def show_keys(self, warn=None):
+        t = Text()
+        if warn:
+            t.append(warn, style=f"bold {RED}")
+        else:
+            wide = self.size.width >= 110
+            for k, d in (("enter", "terminal"), ("p", "pause"), ("x", "stop"), ("r", "rerun"), ("e", "edit watch"),
+                         ("c", "cancel"), ("q", "quit")):
+                t.append(k, style="bold")
+                t.append(f" {d}   " if wide else "  ", style=MUTED)
+        self.query_one("#keys", Static).update(t)
+
+    # ---------------------------------------------------------- actions: all through `job`, as the user
+    def job(self, *args, interactive=False):
+        env = dict(os.environ, JOB_ACTOR="user")
+        if interactive:
+            with self.suspend():
+                subprocess.call([JOB, *args], env=env)
+        else:
+            def work():
+                r = subprocess.run([JOB, *args], env=env, capture_output=True, text=True)
+                if r.returncode:
+                    self.call_from_thread(self.flash, (r.stderr.strip() or f"job {args[0]} failed")[:100])
+            self.run_worker(work, thread=True)
+        self.set_timer(0.7, self.load)
+
+    def on_data_table_row_selected(self, _):
+        j = self.selected()
+        if not j or j["state"] not in ("running", "paused"):
+            self.flash("this job has no terminal")
+            return
+        self.job("attach", j["id"], interactive=True)
+
+    def action_pause(self):
+        j = self.selected()
+        if j and j["state"] in ("running", "paused"):
+            self.job("resume" if j["state"] == "paused" else "pause", j["id"])
+
+    def action_stop(self):
+        j = self.selected()
+        if not j or j["state"] not in ("running", "paused"):
+            return
+        if self.confirm and time.time() - self.confirm < 3:
+            self.confirm = 0
+            self.show_keys()
+            self.job("stop", j["id"])
+        else:
+            self.confirm = time.time()
+            self.show_keys(f"press x again to stop {j['name']}")
+            self.set_timer(3, lambda: self.show_keys() if not self.confirm or time.time() - self.confirm >= 3 else None)
+
+    def action_rerun(self):
+        j = self.selected()
+        if not j or j["state"] in core.LIVE:
+            self.flash("rerun works on ended jobs (stop it first)")
+            return
+        self.job("rerun", j["id"])
+
+    def action_cancel(self):
+        j = self.selected()
+        if j and j["state"] == "queued":
+            self.job("cancel", j["id"])
+
+    def action_edit(self):
+        j = self.selected()
+        if not j:
+            return
+        ws = [w for w in core.watches(j["dir"]) if core.watch_live(w)]
+        if not ws:
+            self.flash("no watch on this job (job watch add NAME WATCH -m REGEX)")
+            return
+        self.job("watch", "edit", j["id"], ws[0]["name"], interactive=True)
+
+    def action_down(self):
+        self.query_one(DataTable).action_cursor_down()
+
+    def action_up(self):
+        self.query_one(DataTable).action_cursor_up()
+
+    def on_resize(self, _):
+        t = self.query_one(DataTable)
+        col = next((c for k, c in t.columns.items() if k.value == "detail"), None)
+        if col is None:
+            return
+        fixed = sum(w for _, key, w in self.COLUMNS if key != "detail") + 2 * len(self.COLUMNS) + 6
+        col.width = max(0, min(36, self.size.width - fixed - 2))
+        t.refresh()
+        self.show_keys()
+
+    def on_data_table_row_highlighted(self, _):
+        self.confirm = 0
+        self.show_keys()
+        self.show_selected()
+
+
+if __name__ == "__main__":
+    code = JobTop(ansi_color=True).run(headless=os.environ.get("JOB_TOP_HEADLESS") == "1") or 0
+    sys.exit(code if isinstance(code, int) else 0)
