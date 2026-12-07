@@ -121,6 +121,8 @@ def report(cwd, self_sid):
     by_pid = {s["pid"]: s for s in sessions}
     by_sid = {s["sessionId"]: s for s in sessions}
     peers = [s for s in sessions if s["sessionId"] != self_sid and related(cwd, s["cwd"])]
+    if not peers:
+        return "", []  # the common case: no nvidia-smi call
 
     gpu = {}  # session id or "job:name" -> [(gpu, MiB)]
     for g, mem, pid in gpu_users():
