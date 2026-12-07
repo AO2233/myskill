@@ -7,6 +7,8 @@
 | Skill | 作用 |
 |---|---|
 | [`job`](skills/job) | 让耗时长的命令你和 Claude 都看得见、管得了，需要处理时自动叫醒 Claude |
+| [`shot`](skills/shot) | 让 Claude 看得见 Wayland 桌面：截图存成文件给它读，可缩放、可裁剪 |
+| [`cc-peers`](hooks/cc-peers)（hook） | 同一仓库里有别的会话正在干活或占着 GPU 时提醒 Claude |
 
 ## 安装
 
@@ -15,8 +17,8 @@ git clone https://github.com/AO2233/myskill ~/Project/myskill
 ~/Project/myskill/install.sh            # 随时可以重跑；--uninstall 卸载
 ```
 
-`install.sh` 会把每个 `skills/<name>` 链接到 `~/.claude/skills/<name>`，把 `job` 和 `job-top` 链接到
-`~/.local/bin/`，并在 `~/.claude/settings.json` 里加三个 hook（其他设置不动）。装完后新开一个 Claude Code 会话。
+`install.sh` 会把每个 `skills/<name>` 链接到 `~/.claude/skills/<name>`，把 `job`、`job-top`、`shot`、
+`cc-peers` 链接到 `~/.local/bin/`，并在 `~/.claude/settings.json` 里加上 job 和 cc-peers 的 hook（其他设置不动）。装完后新开一个 Claude Code 会话。
 
 ---
 
@@ -193,3 +195,25 @@ line = subprocess.run(["python3", "-I", os.path.expanduser("~/.claude/skills/job
 - 每秒都刷新进度行的工具（aria2c 和一些下载器）即使没有任何进展也算"有活动"，所以下载卡死时不会被报成"卡住"。
 - 一个命令同时下载多个文件时，只显示第一个文件的进度。
 - Claude Code 自己的命令（◆ 行）只能看和停止，不能输入，也不记录退出码。
+
+---
+
+## shot
+
+Claude 看不到你的屏幕，X 工具（`import`、`xdotool`、Xephyr）也看不到 Wayland 桌面。`shot` 用 `gnome-screenshot` 截图并输出文件路径，Claude 直接读：
+
+```
+shot              全屏，缩到 1920 宽
+shot -w           当前窗口
+shot -d N         延时 N 秒
+shot -c X,Y,W,H   原分辨率裁剪，看小字
+shot -r           原分辨率
+```
+
+文件在 `~/.cache/shot/`，一天后删除。依赖 `gnome-screenshot` 和 ImageMagick。
+
+---
+
+## cc-peers
+
+Claude Code 的会话之间能互发消息（`SendMessage`），但没有东西告诉一个会话：另一个会话正在改同一个仓库或在用 GPU。`cc-peers` 是 SessionStart 和 UserPromptSubmit hook：同一目录或同一 git 仓库（含 worktree）里有别的会话正在干活或占着 GPU 时，往 Claude 的上下文里加一段短提示，附上可以发消息的会话名。没有冲突时不输出；之后只在出现新的同伴时才提醒；空闲和已退出的会话不报。GPU 占用按进程祖先和 job id 归属。手动运行 `cc-peers` 可以看当前目录的情况。

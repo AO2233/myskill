@@ -7,6 +7,8 @@ Claude Code skills I use.
 | Skill | What it does |
 |---|---|
 | [`job`](skills/job) | Long-running commands that you and Claude can both see and control, and that wake Claude when they need it |
+| [`shot`](skills/shot) | Lets Claude see the Wayland desktop: a screenshot as a file it can read, scaled or cropped |
+| [`cc-peers`](hooks/cc-peers) (hook) | Tells Claude when another live session is working on the same repo or holds a GPU |
 
 ## Install
 
@@ -15,8 +17,8 @@ git clone https://github.com/AO2233/myskill ~/Project/myskill
 ~/Project/myskill/install.sh            # re-run any time; --uninstall to undo
 ```
 
-`install.sh` links each `skills/<name>` to `~/.claude/skills/<name>`, links `~/.local/bin/job` and
-`~/.local/bin/job-top`, and adds three hooks to `~/.claude/settings.json` (your other settings are kept).
+`install.sh` links each `skills/<name>` to `~/.claude/skills/<name>`, links `job`, `job-top`, `shot` and `cc-peers`
+into `~/.local/bin`, and adds the job and cc-peers hooks to `~/.claude/settings.json` (your other settings are kept).
 Start a new Claude Code session afterwards.
 
 ---
@@ -225,3 +227,31 @@ are not touched).
 - When one command downloads several files at once, only the first file's progress is shown.
 - Claude Code's own commands (the ◆ rows) can be watched and stopped but not typed into, and their exit status is
   not recorded.
+
+---
+
+## shot
+
+Claude can't see your screen, and X tools (`import`, `xdotool`, Xephyr) don't see a Wayland desktop. `shot` takes a
+screenshot with `gnome-screenshot` and prints the file path for Claude to read:
+
+```
+shot              full screen, scaled to 1920 px wide
+shot -w           the focused window
+shot -d N         after N seconds
+shot -c X,Y,W,H   a full-resolution region, for small text
+shot -r           full resolution
+```
+
+Files go to `~/.cache/shot/` and are deleted after a day. Needs `gnome-screenshot` and ImageMagick.
+
+---
+
+## cc-peers
+
+Claude Code sessions can message each other (`SendMessage`), but nothing tells a session that another one is
+editing the same repo or using the GPU. `cc-peers` is a SessionStart and UserPromptSubmit hook that adds a short
+note to Claude's context when another live session on the same directory or git repo (worktrees included) is busy
+or holds a GPU, with the session's name to message it. It says nothing otherwise, and on later prompts only when a new
+peer appears; idle and dead sessions are never reported. GPU use is attributed through process ancestry and job ids.
+Run `cc-peers` by hand to see the report for the current directory.

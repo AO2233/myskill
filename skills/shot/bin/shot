@@ -1,0 +1,33 @@
+#!/bin/sh
+# shot: Wayland screenshot to a file for an agent to read; prints the path.
+#   shot              full screen, scaled to 1920px wide
+#   shot -w           focused window
+#   shot -d N         wait N seconds first
+#   shot -c X,Y,W,H   crop this region of the full-res screen (no scaling)
+#   shot -r           full resolution
+set -e
+dir="${XDG_CACHE_HOME:-$HOME/.cache}/shot"
+mkdir -p "$dir"
+find "$dir" -name '*.png' -mmin +1440 -delete 2>/dev/null || true
+args= crop= raw= delay=0
+while getopts wd:c:r o; do
+    case $o in
+        w) args=-w ;;
+        d) delay=$OPTARG ;;
+        c) crop=$OPTARG raw=1 ;;
+        r) raw=1 ;;
+        *) exit 2 ;;
+    esac
+done
+f="$dir/$(date +%H%M%S)-$$.png"
+gnome-screenshot $args -d "$delay" -f "$f"
+[ -s "$f" ] || { echo "shot: capture failed" >&2; exit 1; }
+if [ -n "$crop" ]; then
+    IFS=, read x y w h <<EOF
+$crop
+EOF
+    magick "$f" -crop "${w}x${h}+${x}+${y}" +repage "$f"
+elif [ -z "$raw" ]; then
+    magick "$f" -resize '1920x>' "$f"
+fi
+echo "$f"

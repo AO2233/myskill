@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Tell a Claude Code session about other live sessions on the same project, and who holds the GPUs.
+
+Hook usage (hook JSON on stdin):
+  cc-peers session   SessionStart: report if any peers
+  cc-peers prompt    UserPromptSubmit: report only when the peer set changed
+Plain `cc-peers` prints the report for the current directory.
+Never fails loudly: errors go to ~/.cache/cc-peers/errors.log.
+"""
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+
+CACHE = os.path.expanduser("~/.cache/cc-peers")
+SESSIONS = os.path.expanduser("~/.claude/sessions")
+
+
+def proc_start(pid):
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19]
+    except OSError:
+        return None
+
+
+def repo_key(path, memo={}):
+    """Directories of one repo (worktrees included) share the git common dir."""
+    if path not in memo:
+        try:
+            r = subprocess.run(["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                               capture_output=True, text=True, timeout=2)
+            memo[path] = os.path.dirname(r.stdout.strip()) if r.returncode == 0 else None
+        except Exception:
+            memo[path] = None
+    return memo[path]
+
+
+def related(a, b):
+    """Same directory, or the same git repo (worktrees included). A non-repo parent like ~/Desktop is not a project."""
+    a, b = os.path.realpath(a), os.path.realpath(b)
+    if a == b:
+        return True
+    ka = repo_key(a)
+    return ka is not None and ka == repo_key(b)
+
+
+def live_sessions():
+    out = []
+    for f in glob.glob(f"{SESSIONS}/*.json"):
+        try:
+            d = json.load(open(f))
+        except Exception:
+            continue
+        if d.get("procStart") and proc_start(d.get("pid")) == d["procStart"]:
+            out.append(d)
+    return out
+
+
+def ppid(pid):
+    try:
+        return int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+    except OSError:
+        return 0
+
+
+def job_of(pid):
+    try:
+        env = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+    except OSError:
+        return None
+    jid = next((e[7:].decode() for e in env if e.startswith(b"JOB_ID=")), None)
+    if not jid:
+        return None
+    for m in glob.glob(os.path.expanduser(f"~/.job/projects/*/{jid}/meta.json")):
+        try:
+            return json.load(open(m))
+        except Exception:
+            pass
+    return None
+
+
+def gpu_users():
+    """[(gpu index, MiB, pid)] for compute processes."""
+    try:
+        q = lambda a: subprocess.run(["nvidia-smi", a, "--format=csv,noheader,nounits"],
+                                     capture_output=True, text=True, timeout=4).stdout
+        idx = {u.strip(): i.strip() for i, u in (l.split(",") for l in q("--query-gpu=index,uuid").splitlines() if l)}
+        rows = []
+        for l in q("--query-compute-apps=pid,gpu_uuid,used_memory").splitlines():
+            pid, uuid, mem = (x.strip() for x in l.split(","))
+            rows.append((idx.get(uuid, "?"), int(mem), int(pid)))
+        return rows
+    except Exception:
+        return []
+
+
+def owner(pid, by_pid, by_sid):
+    p = pid
+    for _ in range(64):
+        if p in by_pid:
+            return by_pid[p]
+        p = ppid(p)
+        if p <= 1:
+            break
+    meta = job_of(pid)
+    if meta:
+        s = by_sid.get(meta.get("session"))
+        return s or {"job": meta.get("name"), "cwd": meta.get("cwd", "")}
+    return None
+
+
+def age(ms):
+    m = int(time.time() - ms / 1000) // 60
+    return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
+
+
+def report(cwd, self_sid):
+    sessions = live_sessions()
+    by_pid = {s["pid"]: s for s in sessions}
+    by_sid = {s["sessionId"]: s for s in sessions}
+    peers = [s for s in sessions if s["sessionId"] != self_sid and related(cwd, s["cwd"])]
+
+    gpu = {}  # session id or "job:name" -> [(gpu, MiB)]
+    for g, mem, pid in gpu_users():
+        o = owner(pid, by_pid, by_sid)
+        if not o:
+            continue
+        if "job" in o:
+            if not related(cwd, o["cwd"] or "/nonexistent"):
+                continue
+            key = f"job:{o['job']}"
+        else:
+            if o["sessionId"] == self_sid:
+                key = "self"
+            elif o in peers:
+                key = o["sessionId"]
+            else:
+                continue
+        gpu.setdefault(key, []).append((g, mem))
+
+    def gpus(key):
+        u = gpu.get(key)
+        return " GPU " + ",".join(f"{g}:{m // 1024}G" if m >= 1024 else f"{g}:{m}M" for g, m in sorted(u)) if u else ""
+
+    lines = []
+    for s in sorted(peers, key=lambda s: s.get("startedAt", 0)):
+        rel = os.path.relpath(s["cwd"], cwd)
+        where = "" if rel == "." else f" in {rel if not rel.startswith('../..') else s['cwd']}"
+        lines.append(f"  pid {s['pid']} \"{s.get('name', '?')}\" {s.get('kind', '?')}/{s.get('status', '?')}"
+                     f" {age(s.get('startedAt', 0))}{where}{gpus(s['sessionId'])}")
+    for key in sorted(k for k in gpu if k.startswith("job:")):
+        lines.append(f"  {key}{gpus(key)}")
+    # idle sessions touch nothing; only busy ones or GPU holders matter
+    peers = [s for s in peers if s.get("status") == "busy" or s["sessionId"] in gpu]
+    lines = [l for l in lines if any(f"pid {s['pid']} " in l for s in peers) or l.startswith("  job:")]
+    if not peers:
+        return "", []
+    head = (f"[cc-peers] {len(peers)} other Claude session(s) working on this project — don't overwrite their files"
+            f" or take their GPU; coordinate via SendMessage to the quoted name:")
+    if "self" in gpu:
+        lines.append(f"  (this session{gpus('self')})")
+    return "\n".join([head] + lines), sorted(s["sessionId"] for s in peers)
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    data = {}
+    if mode:
+        try:
+            data = json.load(sys.stdin)
+        except Exception:
+            pass
+    sid = data.get("session_id", "")
+    text, ids = report(data.get("cwd") or os.getcwd(), sid)
+    if mode == "prompt":
+        os.makedirs(CACHE, exist_ok=True)
+        cur = os.path.join(CACHE, f"{sid}.json")
+        try:
+            last = json.load(open(cur))
+        except Exception:
+            last = None
+        json.dump(ids, open(cur, "w"))
+        if not set(ids) - set(last or []):
+            return
+    elif mode == "session":
+        os.makedirs(CACHE, exist_ok=True)
+        json.dump(ids, open(os.path.join(CACHE, f"{sid}.json"), "w"))
+    if text:
+        print(text)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        if len(sys.argv) > 1:
+            os.makedirs(CACHE, exist_ok=True)
+            with open(os.path.join(CACHE, "errors.log"), "a") as f:
+                f.write(f"{time.ctime()} {sys.argv[1:]} {e!r}\n")
+        else:
+            raise
