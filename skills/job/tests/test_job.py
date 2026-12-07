@@ -123,6 +123,51 @@ def wait_for(pred, timeout=10, step=0.1):
     return None
 
 
+STRAYS = """#!/usr/bin/env bash
+set -euo pipefail
+bash -c 'trap "" TERM HUP; exec -a {tag}-deaf sleep 300' &
+bash -c 'exec -a {tag}-slow bash -c "trap \\"sleep 2; exit 0\\" TERM; while :; do sleep 0.1; done"' &
+echo up
+exec sleep 300 2>&1 | cat
+"""
+
+
+def strays(tag):
+    """Processes left of a STRAYS job: their command lines start with `tag`."""
+    out = []
+    for p in os.listdir("/proc"):
+        try:
+            if p.isdigit():
+                with open(f"/proc/{p}/cmdline", "rb") as f:
+                    if f.read().startswith(tag.encode()):
+                        out.append(int(p))
+        except OSError:
+            pass
+    return out
+
+
+def check_stop_ends_the_whole_job(t):
+    """`exec java … | grep`: the shell dies on SIGTERM at once, so its end was recorded and `job stop` returned
+    while children that ignore SIGTERM, or take a while to exit, kept running."""
+    tag = "zz-stoptest-" + secrets.token_hex(3)
+    script = os.path.join(t.p, "s.sh")
+    with open(script, "w") as f:
+        f.write(STRAYS.format(tag=tag))
+    os.chmod(script, 0o755)
+    try:
+        t.run_job("strays", script)
+        t.assertTrue(wait_for(lambda: len(strays(tag)) == 2, timeout=10), "both children start")
+        time.sleep(0.5)                                       # their traps are set
+        r = t.w.job("stop", "strays", "--grace", "4", cwd=t.p)
+        t.assertEqual(r.returncode, 0, r.stderr)
+        t.assertIn("killed by SIGKILL after 4s (1 process)", r.stdout)   # the deaf one; the slow one made it in time
+        t.assertEqual(strays(tag), [])
+        t.assertIn("stopped by", t.wait("strays").stdout.splitlines()[0])
+    finally:
+        for pid in strays(tag):
+            os.kill(pid, signal.SIGKILL)
+
+
 class Base(unittest.TestCase):
     systemd = False
 
@@ -179,6 +224,7 @@ class ProgressTest(unittest.TestCase):
             t.add({"done": i * 10.0, "total": 200.0, "unit": ""}, now + i)
         self.assertAlmostEqual(t.rate(), 10.0)
         self.assertAlmostEqual(t.eta({"done": 100.0, "total": 200.0}), 10.0)
+        self.assertIsNone(t.eta({"done": 100.0, "total": 20000.0}))    # under 1% done: no guess
         t.add({"done": 0.0, "total": 50.0, "unit": ""}, now + 12)       # a new stage starts over
         self.assertIsNone(t.rate())
 
@@ -285,7 +331,8 @@ class RunTest(Base):
         self.assertEqual(self.w.job("run", "there", "sleep 3", cwd=other).returncode, 0)
         mine = self.w.job("ls", cwd=self.p).stdout
         self.assertIn("here", mine)
-        self.assertNotIn("there", mine)
+        self.assertNotIn("● there", mine)                         # not a row: a count of live jobs elsewhere
+        self.assertIn("+ 1 live in other projects: there [", mine)
         self.assertIn("there", self.w.job("ls", "--all", cwd=self.p).stdout)
         empty = self.w.project()
         self.assertIn("live in other projects", self.w.job("ls", cwd=empty).stdout)
@@ -525,7 +572,8 @@ class HookTest(Base):
                  'echo \\"; pip install x': True, "pip install foo": True, "cd x && make -j8": True,
                  "cd x\nmake": True, "for d in a b; do make -C $d; done": True, "sudo apt install -y x": True,
                  "curl -L -o f.tgz https://x": True, "curl -LO https://x": True, "echo $(make)": True,
-                 "cat <<'EOF' > f\nhi\nEOF\npip install x": True, "python train.py": True}
+                 "cat <<'EOF' > f\nhi\nEOF\npip install x": True, "python train.py": True,
+                 "python3 /home/x/ml-train/fake/report.py s0": False, "python3 scripts/train_lora.py": True}
         for cmd, want in cases.items():
             self.assertEqual(bool(mod.LONG.search(mod.code_only(cmd))), want, cmd)
 
@@ -680,6 +728,25 @@ class FixesTest(Base):
                 {"tool_name": "Bash", "tool_input": {"command": cmd, "run_in_background": True}}))
             self.assertEqual(r.stdout, "", cmd)
 
+    def test_older_runs_tail_and_live_elsewhere(self):
+        """Two rows of one name were taken for a duplicate; a job started from a subdirectory went unseen."""
+        for _ in range(2):
+            self.run_job("again", "true")
+            self.assertEqual(self.wait("again").returncode, 0)
+        rows = [l for l in self.w.job("ls", cwd=self.p).stdout.splitlines() if l.split()[1:2] == ["again"]]
+        self.assertEqual(len(rows), 2)
+        self.assertNotIn("older run", rows[0])
+        self.assertIn("older run]", rows[1])
+        sub = os.path.join(self.p, "sub")
+        os.makedirs(sub)
+        self.assertEqual(self.w.job("run", "elsewhere", "sleep 20", cwd=sub).returncode, 0)
+        self.assertRegex(self.w.job("ls", cwd=self.p).stdout, r"\+ 1 live in other projects: elsewhere \[")
+        self.assertIn("[job] ended: exit 0", self.w.job("tail", "again", cwd=self.p).stdout)
+        self.w.job("stop", "elsewhere", "--grace", "1", cwd=sub)
+
+    def test_stop_ends_the_whole_job(self):
+        check_stop_ends_the_whole_job(self)
+
     def test_reused_pid_is_not_the_recorder(self):
         import backend
         self.assertTrue(backend.runs(os.getpid(), "python"))
@@ -719,7 +786,7 @@ class KeepTest(Base):
         self.age("a", 10)
         r = self.w.job("rm", "live", "a", cwd=self.p)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("live is running", r.stderr)
+        self.assertRegex(r.stderr, r"live \(live-[0-9a-f]{4}\) is running")   # which run: ids, not just names
         self.assertIn("a", self.w.job("ls", cwd=self.p).stdout)          # nothing deleted
         r = self.w.job("rm", "--ended", "--older-than", "5", cwd=self.p)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -792,6 +859,9 @@ class SystemdTest(Base):
         self.assertEqual(self.w.job("stop", "sd", cwd=self.p).returncode, 0)
         r = self.wait("sd")
         self.assertEqual(r.returncode, 143, r.stdout)
+
+    def test_stop_ends_the_whole_scope(self):
+        check_stop_ends_the_whole_job(self)
 
 
 if __name__ == "__main__":

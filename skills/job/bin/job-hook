@@ -29,7 +29,7 @@ LONG = re.compile(r"(^|[;&|({\n]\s*|\b(then|do|else)\s+)(sudo\s+(-\S+\s+)*|env\s
                   r"|apt(-get)? (install|upgrade|full-upgrade|dist-upgrade)|cargo (build|install)|make\b|cmake --build"
                   r"|ninja\b|go build|docker (build|pull)|aria2c|wget|curl\b[^;&|\n]*\s(-[A-Za-z]*[oO]|--output|--remote-name)\b"
                   r"|hf download|huggingface-cli download"
-                  r"|git clone|rsync|yt-dlp|ollama pull|accelerate launch|torchrun|python3? \S*train\S*\.py)")
+                  r"|git clone|rsync|yt-dlp|ollama pull|accelerate launch|torchrun|python3? (\S*/)?[^\s/]*train[^\s/]*\.py)")
 WRAPPERS = {"sudo", "nohup", "nice", "ionice", "time", "env", "exec", "stdbuf", "timeout", "command"}
 NOTE = ("ended", "asking", "stalled", "lost", "cancelled")
 USER_ACTS = {"pause": "paused", "resume": "resumed", "stop": "stopped", "send": "typed into", "cancel": "cancelled",

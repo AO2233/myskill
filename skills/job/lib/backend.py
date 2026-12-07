@@ -197,7 +197,9 @@ def resume(j):
 
 
 def stop(j, grace=10):
-    """SIGTERM, then SIGKILL after `grace` seconds if the job has not ended."""
+    """SIGTERM, then SIGKILL after `grace` seconds to whatever is left. Done only when the end is recorded and none of
+    the job's processes remain: the shell can end first (`exec java … | grep`: bash waits on java, but dies on SIGTERM
+    at once) while java still shuts down, or ignores SIGTERM. Returns how it ended, in words."""
     u = j["run"].get("unit")
     if u:
         _systemctl("thaw", u + ".scope")
@@ -205,15 +207,31 @@ def stop(j, grace=10):
     else:
         _killpg(j, signal.SIGCONT)
         _killpg(j, signal.SIGTERM)
-    deadline = time.time() + grace
-    while time.time() < deadline:
-        if os.path.exists(os.path.join(j["dir"], "exit.json")):
-            return
-        time.sleep(0.2)
+    if _gone(j, time.time() + grace):
+        return "ended on SIGTERM"
+    left = _left(j)
     if u:
         _systemctl("kill", "--signal=SIGKILL", u + ".scope")
     else:
         _killpg(j, signal.SIGKILL, keep_exec=True)
+    if not _gone(j, time.time() + 5):
+        raise core.JobError(f"still running after SIGKILL: pid {' '.join(map(str, _left(j)))}")
+    return f"killed by SIGKILL after {grace:g}s" + (f" ({len(left)} process{'es' * (len(left) != 1)})" if left else "")
+
+
+def _left(j):
+    """The job's live processes; job-exec, which records the end, is not one."""
+    return [p for p in pids(j) if p != j["run"].get("pid") and (_stat(p) or "Z")[0] != "Z"]
+
+
+def _gone(j, deadline):
+    """Wait until the end is recorded and no process of the job is left; False at the deadline."""
+    while True:
+        if os.path.exists(os.path.join(j["dir"], "exit.json")) and not _left(j):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.2)
 
 
 def _killpg(j, sig, keep_exec=False):

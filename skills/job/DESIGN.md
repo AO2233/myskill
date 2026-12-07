@@ -60,7 +60,7 @@ Shared code: `lib/jobcore.py` (paths, atomic I/O, state reading, exit-code table
 
 Jobs are kept, ended or not, until `job rm` (or `d d` in `job-top`) deletes their directory; nothing else deletes a job. The deletion appends `removed`.
 
-Job ids are unique across projects, so `job log ID` works from anywhere; names reach other projects only for reading (`log`, `wait`, `--after`): `stop`, `pause`, `resume`, `send`, `cancel`, `rerun` and watch changes take this project's names only; `job ls` shows the current project, `job ls --all` every project, and an empty `job ls` says how many jobs run elsewhere.
+Job ids are unique across projects, so `job log ID` works from anywhere; names reach other projects only for reading (`log`, `wait`, `--after`): `stop`, `pause`, `resume`, `send`, `cancel`, `rerun` and watch changes take this project's names only; `job ls` shows the current project, `job ls --all` every project, and says how many jobs run elsewhere (an empty one with a count, otherwise a last line naming them). `job ls` marks earlier runs of a name `older run`. `job stop` returns only when no process of the job is left: SIGTERM, then SIGKILL after `--grace` to whatever remains (the shell of `exec java … | grep` dies at once and records the end while java may still run).
 
 Readers (`ls`, `log`, `wait`, `top`, hooks, status line) never write. Notifications come from `job-notify`, so they fire whether or not anyone is looking.
 
@@ -96,7 +96,7 @@ No tool gets special code. Progress is a series of samples `(t, done, total, uni
 |---|---|
 | fraction | done / total |
 | rate | Δdone / Δt, smoothed |
-| ETA | (total − done) / rate; the tool's own ETA when it prints one |
+| ETA | (total − done) / rate, from 1% done on; the tool's own ETA when it prints one |
 | stalled | no change for `JOB_STALL` s in samples, output, CPU, disk writes or network |
 | asking | the last line looks like a question and nothing moved for 5 s |
 

@@ -4,7 +4,7 @@
   job run NAME [--] CMD...            start CMD (one argument: a shell string) in this directory; returns at once
   job wait NAME [-m RE] [-i S] [-t S] [--past]   block until the job ends, asks for input, stalls, or the condition holds
   job ls [--all]                      this project's jobs (every project's with --all)
-  job log NAME [-n N] [-f]            output numbered like cat -n
+  job log|tail NAME [-n N] [-f]       output numbered like cat -n
   job send NAME TEXT... | --keys K... type into the job's terminal (+ Enter) | send tmux keys such as C-c
   job stop|pause|resume NAME
   job rerun NAME [-- CMD...]          run it again in the same directory, optionally with a new command
@@ -471,13 +471,15 @@ def cmd_ls(a):
     if a.json:
         print(json.dumps(js, ensure_ascii=False, indent=1, default=str))
         return 0
+    others = [] if a.all else [j for j in core.jobs(None) if j["state"] in core.LIVE and j["project"] != here]
     if not js:
-        others = [j for j in core.jobs(None) if j["state"] in core.LIVE]
         print("no jobs here" + (f"; {len(others)} live in other projects (job ls --all)" if others else ""))
-    now = time.time()
-    for j in js:
+    now, seen = time.time(), set()
+    for j in js:                                         # newest first: the name means the first of each
         where = f" · {core.home(j['cwd'])}" if a.all else ""
-        print(f"{core.glyph(j)} {j['name']}  {core.summary(j, now)}  [{j['id']}]{where}")
+        older = ", older run" if (j["project"], j["name"]) in seen else ""
+        seen.add((j["project"], j["name"]))
+        print(f"{core.glyph(j)} {j['name']}  {core.summary(j, now)}  [{j['id']}{older}]{where}")
         if j["state"] == "failed" and j["exit"].get("error"):
             print(f"    > {j['exit']['error'][:160]}")
         elif j["state"] in ("running", "paused"):
@@ -487,6 +489,9 @@ def cmd_ls(a):
         for w in core.watches(j["dir"]):
             if core.watch_live(w) and j["state"] in core.LIVE:
                 print(f"    watch {core.watch_words(w)}")
+    if js and others:
+        print(f"+ {len(others)} live in other projects: " + ", ".join(f"{j['name']} [{j['id']}]" for j in others[:5]) +
+              " (job ls --all)")
     errs = core.recent_errors(now - 3600)
     if errs:
         print(f"! {len(errs)} error(s) in the last hour, see {core.home(core.ERRORS)}; last: {errs[-1][20:160]}")
@@ -550,7 +555,7 @@ def cmd_control(a):
     else:
         core.write_json(os.path.join(j["dir"], "stop.json"), {"by": core.actor(), "t": time.time()})
         core.emit(j["project"], j, "stop")
-        backend.stop(j, grace=a.grace)
+        print(f"stopped {j['name']} ({j['id']}): {backend.stop(j, grace=a.grace)}")
         return 0
     core.emit(j["project"], j, a.sub)
     return 0
@@ -579,7 +584,7 @@ def cmd_rm(a):
         js = [core.load(core.resolve(ref, local=True)) for ref in a.names]
     live = [j for j in js if j["state"] in core.LIVE]
     if live:
-        raise core.JobError(", ".join(f"{j['name']} is {j['state']}" for j in live) +
+        raise core.JobError(", ".join(f"{j['name']} ({j['id']}) is {j['state']}" for j in live) +
                             "; stop it first (job cancel for a queued job). Nothing was deleted")
     for j in js:
         backend.kill_window(j["id"])
@@ -747,7 +752,7 @@ def parser():
     ls = sub.add_parser("ls", help="jobs of this project")
     ls.add_argument("--all", action="store_true", help="every project")
     ls.add_argument("--json", action="store_true")
-    lg = sub.add_parser("log", help="output numbered like cat -n")
+    lg = sub.add_parser("log", aliases=["tail"], help="output numbered like cat -n")
     lg.add_argument("name", metavar="NAME")
     lg.add_argument("-n", type=int, default=50, metavar="N", help="last N lines (default 50, 0 = all)")
     lg.add_argument("-f", "--follow", action="store_true")
@@ -786,7 +791,7 @@ def parser():
 
 def main():
     a = parser().parse_args()
-    handler = {"run": cmd_run, "wait": cmd_wait, "ls": cmd_ls, "log": cmd_log, "send": cmd_send, "stop": cmd_control,
+    handler = {"run": cmd_run, "wait": cmd_wait, "ls": cmd_ls, "log": cmd_log, "tail": cmd_log, "send": cmd_send, "stop": cmd_control,
                "pause": cmd_control, "resume": cmd_control, "cancel": cmd_cancel, "rerun": cmd_rerun,
                "attach": cmd_attach, "rm": cmd_rm, "watch": cmd_watch, "top": cmd_top, "help": cmd_help}[a.sub]
     try:

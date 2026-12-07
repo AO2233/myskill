@@ -164,8 +164,10 @@ class Tracker:
         return (d1 - d0) / (t1 - t0)
 
     def eta(self, sample):
+        """None below 1% done: work started all at once (20000 games in flight) finishes mostly at the end, so its
+        first few completions say nothing about the rest."""
         r = self.rate()
-        if not r:
+        if not r or sample["done"] < 0.01 * sample["total"]:
             return None
         return max(0.0, (sample["total"] - sample["done"]) / r)
 
