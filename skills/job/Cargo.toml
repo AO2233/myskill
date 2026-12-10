@@ -1,0 +1,27 @@
+[package]
+name = "job"
+version = "3.0.0"
+edition = "2021"
+description = "Long-running commands in tmux terminals that a person and an agent share"
+license = "MIT"
+
+[[bin]]
+name = "job"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+fancy-regex = "0.14"
+libc = "0.2"
+ratatui = "0.29"
+crossterm = "0.28"
+ansi-to-tui = "7"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

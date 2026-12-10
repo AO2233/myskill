@@ -5,7 +5,22 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")" && pwd)
 skills=~/.claude/skills
 settings=~/.claude/settings.json
-tools=(skills/job/bin/job skills/job/bin/job-top skills/shot/bin/shot hooks/cc-peers)
+tools=(skills/job/bin/job skills/shot/bin/shot hooks/cc-peers)
+release=https://github.com/AO2233/myskill/releases/latest/download
+
+# job is one binary: built with cargo when there is one, else the release binary for this machine
+build_job() {
+  local out="$repo/skills/job/bin/job"
+  mkdir -p "$(dirname "$out")"
+  if command -v cargo >/dev/null; then
+    (cd "$repo/skills/job" && cargo build --release --quiet) && cp "$repo/skills/job/target/release/job" "$out.new"
+  else
+    local os arch
+    os=$(uname -s | tr A-Z a-z); arch=$(uname -m); [[ $arch == arm64 ]] && arch=aarch64
+    curl -fsSL "$release/job-$os-$arch" -o "$out.new"
+  fi
+  chmod +x "$out.new" && mv "$out.new" "$out" && echo "built $out"
+}
 
 if [[ ${1:-} == --uninstall ]]; then
   for d in "$repo"/skills/*/; do
@@ -15,7 +30,7 @@ if [[ ${1:-} == --uninstall ]]; then
   for t in "${tools[@]}"; do
     [[ -L ~/.local/bin/$t ]] && rm ~/.local/bin/$t && echo "unlinked ~/.local/bin/$t"
   done
-  rm -f ~/.local/share/applications/job-top.desktop
+  rm -f ~/.local/share/applications/job-top.desktop ~/.local/share/applications/jobs.desktop
   mode=remove
 else
   mkdir -p "$skills" ~/.local/bin
@@ -27,15 +42,20 @@ else
     fi
     ln -sfn "${d%/}" "$skills/$n" && echo "linked $skills/$n"
   done
+  build_job
   chmod +x "$repo"/skills/*/bin/* "$repo"/hooks/*
+  rm -f ~/.local/bin/job-top
   for t in "${tools[@]}"; do
     ln -sfn "$repo/${t}" ~/.local/bin/${t##*/} && echo "linked ~/.local/bin/${t##*/}"
   done
-  mkdir -p ~/.local/share/applications                # app launcher entry: search "jobs" (default terminal)
-  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=jobs' 'Comment=Live view of long-running jobs (job top)' \
-    "Exec=$HOME/.local/bin/job-top" 'Icon=utilities-system-monitor' \
-    'Terminal=true' 'Categories=System;Monitor;' 'Keywords=job;top;progress;download;' \
-    > ~/.local/share/applications/job-top.desktop && echo "added app launcher entry: jobs"
+  if [[ $(uname -s) == Linux ]]; then                # app launcher entry: search "jobs" (default terminal)
+    mkdir -p ~/.local/share/applications
+    rm -f ~/.local/share/applications/job-top.desktop
+    printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=jobs' 'Comment=Live view of long-running jobs' \
+      "Exec=$HOME/.local/bin/job top" 'Icon=utilities-system-monitor' \
+      'Terminal=true' 'Categories=System;Monitor;' 'Keywords=job;top;progress;download;' \
+      > ~/.local/share/applications/jobs.desktop && echo "added app launcher entry: jobs"
+  fi
   mode=add
 fi
 
@@ -44,9 +64,9 @@ python3 - "$settings" "$mode" "$repo" <<'PY'
 import json, os, sys
 path, mode, repo = sys.argv[1:4]
 cfg = json.load(open(path)) if os.path.exists(path) else {}
-job = "python3 -I ~/.claude/skills/job/bin/job-hook "
+job = "~/.claude/skills/job/bin/job hook "
 peers = f"python3 -I {repo}/hooks/cc-peers "
-ours = (job, peers, "python3 -I ~/.claude/skills/job/job.py hook ", "python3 -I ~/Project/cc-peers/cc-peers ",
+ours = (job, peers, "python3 -I ~/.claude/skills/job/bin/job-hook ", "python3 -I ~/.claude/skills/job/job.py hook ", "python3 -I ~/Project/cc-peers/cc-peers ",
         "python3 -I ~/.claude/skills/peers/bin/cc-peers ")  # older ones replaced
 want = {"PreToolUse": ("Bash", [job + "pre"]), "SessionStart": (None, [job + "session", peers + "session"]),
         "UserPromptSubmit": (None, [job + "prompt", peers + "prompt"])}
@@ -77,7 +97,7 @@ print(("registered" if mode == "add" else "removed") + " hooks in " + path)
 PY
 
 if [[ $mode == add ]]; then
-  for t in tmux systemd-run uv gdbus gnome-screenshot magick; do
+  for t in tmux gnome-screenshot magick; do
     command -v "$t" >/dev/null || echo "note: $t not found (see README: Requirements)"
   done
 fi
