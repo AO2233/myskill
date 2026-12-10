@@ -12,4 +12,5 @@
 # 交互方式：job skill
 
 - 长任务、需要我（用户）了解进度的任务、可能要我输入的任务（sudo、密码、确认），都用 `job run`，方便我在 `job top` 里旁观和接管。
+- job 里的命令完整、实时地输出（不加 `| tail`、`| grep`、`-q`、`> /dev/null`，有 `-v` / `--progress` 就打开），让我在终端里看到全过程；你要省上下文，就在读的时候截取（`job wait -n N`、`job log NAME -n N`、`job log NAME | grep …`），不要在命令里截。
 - 等待用 `job wait NAME`（放后台）；进度问题看 `job ls`；停止用 `job stop`，不要手动 kill job 的进程。
