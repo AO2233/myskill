@@ -17,8 +17,8 @@ git clone https://github.com/AO2233/myskill ~/Project/myskill
 ~/Project/myskill/install.sh            # re-run any time; --uninstall to undo
 ```
 
-`install.sh` links each `skills/<name>` to `~/.claude/skills/<name>`, builds or downloads `job`, links `job`, `shot` and
-`cc-peers` into `~/.local/bin`, and adds the job and cc-peers hooks to `~/.claude/settings.json` (your other settings are kept).
+`install.sh` links each `skills/<name>` to `~/.claude/skills/<name>`, installs `job` into `~/.local/bin` (built with cargo, or
+downloaded), links `shot` and `cc-peers` there, and adds the job and cc-peers hooks to `~/.claude/settings.json` (your other settings are kept).
 Start a new Claude Code session afterwards.
 
 ---

@@ -5,12 +5,13 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")" && pwd)
 skills=~/.claude/skills
 settings=~/.claude/settings.json
-tools=(skills/job/bin/job skills/shot/bin/shot hooks/cc-peers)
+tools=(skills/shot/bin/shot hooks/cc-peers)
 release=https://github.com/AO2233/myskill/releases/latest/download
 
-# job is one binary: built with cargo when there is one, else the release binary for this machine
+# job is one binary, installed outside the repo (checking out another commit must not touch it): built with cargo
+# when there is one, else the release binary for this machine
 build_job() {
-  local out="$repo/skills/job/bin/job"
+  local out=~/.local/bin/job
   mkdir -p "$(dirname "$out")"
   if command -v cargo >/dev/null; then
     (cd "$repo/skills/job" && cargo build --release --quiet) && cp "$repo/skills/job/target/release/job" "$out.new"
@@ -19,7 +20,7 @@ build_job() {
     os=$(uname -s | tr A-Z a-z); arch=$(uname -m); [[ $arch == arm64 ]] && arch=aarch64
     curl -fsSL "$release/job-$os-$arch" -o "$out.new"
   fi
-  chmod +x "$out.new" && mv "$out.new" "$out" && echo "built $out"
+  chmod +x "$out.new" && rm -f "$out" && mv "$out.new" "$out" && echo "installed $out"
 }
 
 if [[ ${1:-} == --uninstall ]]; then
@@ -30,7 +31,7 @@ if [[ ${1:-} == --uninstall ]]; then
   for t in "${tools[@]}"; do
     [[ -L ~/.local/bin/$t ]] && rm ~/.local/bin/$t && echo "unlinked ~/.local/bin/$t"
   done
-  rm -f ~/.local/share/applications/job-top.desktop ~/.local/share/applications/jobs.desktop
+  rm -f ~/.local/share/applications/job-top.desktop ~/.local/share/applications/jobs.desktop ~/.local/bin/job
   mode=remove
 else
   mkdir -p "$skills" ~/.local/bin
@@ -44,7 +45,7 @@ else
   done
   build_job
   chmod +x "$repo"/skills/*/bin/* "$repo"/hooks/*
-  rm -f ~/.local/bin/job-top
+  rm -rf ~/.local/bin/job-top "$repo/skills/job/bin"
   for t in "${tools[@]}"; do
     ln -sfn "$repo/${t}" ~/.local/bin/${t##*/} && echo "linked ~/.local/bin/${t##*/}"
   done
@@ -64,9 +65,9 @@ python3 - "$settings" "$mode" "$repo" <<'PY'
 import json, os, sys
 path, mode, repo = sys.argv[1:4]
 cfg = json.load(open(path)) if os.path.exists(path) else {}
-job = "~/.claude/skills/job/bin/job hook "
+job = "~/.local/bin/job hook "
 peers = f"python3 -I {repo}/hooks/cc-peers "
-ours = (job, peers, "python3 -I ~/.claude/skills/job/bin/job-hook ", "python3 -I ~/.claude/skills/job/job.py hook ", "python3 -I ~/Project/cc-peers/cc-peers ",
+ours = (job, peers, "~/.claude/skills/job/bin/job hook ", "python3 -I ~/.claude/skills/job/bin/job-hook ", "python3 -I ~/.claude/skills/job/job.py hook ", "python3 -I ~/Project/cc-peers/cc-peers ",
         "python3 -I ~/.claude/skills/peers/bin/cc-peers ")  # older ones replaced
 want = {"PreToolUse": ("Bash", [job + "pre"]), "SessionStart": (None, [job + "session", peers + "session"]),
         "UserPromptSubmit": (None, [job + "prompt", peers + "prompt"])}

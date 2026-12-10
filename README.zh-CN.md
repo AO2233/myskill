@@ -17,8 +17,8 @@ git clone https://github.com/AO2233/myskill ~/Project/myskill
 ~/Project/myskill/install.sh            # 随时可以重跑；--uninstall 卸载
 ```
 
-`install.sh` 会把每个 `skills/<name>` 链接到 `~/.claude/skills/<name>`，编译或下载 `job`，把 `job`、`shot`、
-`cc-peers` 链接到 `~/.local/bin/`，并在 `~/.claude/settings.json` 里加上 job 和 cc-peers 的 hook（其他设置不动）。装完后新开一个 Claude Code 会话。
+`install.sh` 会把每个 `skills/<name>` 链接到 `~/.claude/skills/<name>`，把 `job` 装进 `~/.local/bin/`（有 cargo 就编译，否则下载），把 `shot`、
+`cc-peers` 链接到那里，并在 `~/.claude/settings.json` 里加上 job 和 cc-peers 的 hook（其他设置不动）。装完后新开一个 Claude Code 会话。
 
 ---
 

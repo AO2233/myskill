@@ -66,6 +66,8 @@ enum Cmd {
     Exec { dir: std::path::PathBuf },
     #[command(hide = true)]
     Hook { what: String },
+    #[command(name = "__adopt", hide = true)]
+    Adopt { dir: std::path::PathBuf },
 }
 
 #[derive(Args)]
@@ -184,6 +186,7 @@ fn main() {
     let cli = Cli::parse();
     let (sub, res) = match cli.cmd {
         Cmd::Exec { dir } => std::process::exit(exec::main(&dir)),
+        Cmd::Adopt { dir } => std::process::exit(exec::adopt(&dir)),
         Cmd::Hook { what } => std::process::exit(hook::main(&what)),
         Cmd::Run(a) => ("run", cli::run(a)),
         Cmd::Wait(a) => ("wait", wait::wait(a)),

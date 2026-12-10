@@ -103,7 +103,7 @@ fn run(dir: &Path) -> Result<i32, String> {
             let quit = Arc::new(AtomicBool::new(false));
             let mon = {
                 let (dir, meta, quit) = (dir.to_path_buf(), meta.clone(), quit.clone());
-                std::thread::spawn(move || Monitor::new(dir, meta, started, pgid).run(&quit))
+                std::thread::spawn(move || Monitor::new(dir, meta, started, pgid, me).run(&quit))
             };
             let st = wait_for(pid);
             quit.store(true, Ordering::SeqCst);
@@ -236,8 +236,8 @@ struct Monitor {
 }
 
 impl Monitor {
-    fn new(dir: PathBuf, meta: Meta, started: f64, pgid: i32) -> Self {
-        Monitor { dir, meta, started, pgid, me: std::process::id() as i32, pos: 0, partial: vec![], report_pos: 0,
+    fn new(dir: PathBuf, meta: Meta, started: f64, pgid: i32, me: i32) -> Self {
+        Monitor { dir, meta, started, pgid, me, pos: 0, partial: vec![], report_pos: 0,
                   tail: VecDeque::new(), out_at: started, active_at: started, cpu: None, tracker: Tracker::default(),
                   reported: None, eta: None, rate: None, asked: None, st: Status::default(), written: None }
     }
@@ -414,4 +414,24 @@ fn push_unique(v: &mut Vec<String>, s: String) {
             v.remove(0);
         }
     }
+}
+
+/// `job __adopt DIR`: watch a job whose recorder is from an earlier version (it still records the end), so that it
+/// gets progress, asking and stalled like any other. Leaves the command and its recorder alone.
+pub fn adopt(dir: &Path) -> i32 {
+    let Ok(Some(meta)) = core::read_json::<Meta>(&dir.join("meta.json")) else { return 1 };
+    let Ok(Some(run)) = core::read_json::<Run>(&dir.join("run.json")) else { return 1 };
+    let mut m = Monitor::new(dir.to_path_buf(), meta, run.started, run.pgid, run.pid);
+    // what happened before we looked is unknown: count from now, or a quiet past would read as a stall
+    m.active_at = core::now();
+    m.out_at = m.active_at;
+    m.pos = std::fs::metadata(dir.join("out.log")).map(|x| x.len()).unwrap_or(0).saturating_sub(65536);
+    let poll = core::env_f("JOB_POLL", 1.0).max(0.1);
+    while !dir.join("exit.json").exists() && core::pid_alive(run.pid) {
+        if let Err(e) = m.tick(poll) {
+            core::log_error(&format!("job __adopt {}", m.meta.id), &e);
+        }
+        std::thread::sleep(Duration::from_secs_f64(poll));
+    }
+    0
 }
