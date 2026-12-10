@@ -215,6 +215,11 @@ fn glyph(j: &Job, tick: usize) -> Span<'static> {
     }
 }
 
+/// At most `w` columns, a cut marked with …
+fn fit(s: &str, w: usize) -> String {
+    if s.chars().count() <= w { s.into() } else { format!("{}…", s.chars().take(w - 1).collect::<String>()) }
+}
+
 fn row(j: &Job, tick: usize) -> Row<'static> {
     let t = now();
     let st = &j.status;
@@ -251,13 +256,13 @@ fn row(j: &Job, tick: usize) -> Row<'static> {
     let name_style = if matches!(j.state, State::Done | State::Stopped) { muted } else { Style::default() };
     Row::new(vec![
         Cell::from(glyph(j, tick)),
-        Cell::from(Span::styled(j.name().to_string(), name_style)),
+        Cell::from(Span::styled(fit(j.name(), 22), name_style)),
         Cell::from(prog),
         Cell::from(detail),
         Cell::from(Line::styled(rate, Style::default().fg(SKY)).right_aligned()),
         Cell::from(Line::styled(eta, Style::default().fg(YELLOW)).right_aligned()),
         Cell::from(Line::styled(age, muted).right_aligned()),
-        Cell::from(Span::styled(proj, muted)),
+        Cell::from(Span::styled(fit(&proj, 14), muted)),
     ])
 }
 
@@ -287,7 +292,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                                right("ETA"), right("AGE"), Cell::from("PROJECT")]).style(Style::default().fg(MUTED));
     let widths = [Constraint::Length(1), Constraint::Length(22), Constraint::Length(19), Constraint::Min(10),
                   Constraint::Length(10), Constraint::Length(7), Constraint::Length(7), Constraint::Length(14)];
-    let table = Table::new(rows, widths).header(header)
+    let table = Table::new(rows, widths).header(header).column_spacing(2)
         .block(rounded(ACCENT).title(Span::styled(" jobs ", Style::default().fg(ACCENT).bold()))
                .title_bottom(Line::styled(format!(" {sub} "), Style::default().fg(MUTED)).right_aligned()))
         .row_highlight_style(Style::default().bg(Color::Rgb(0x31, 0x32, 0x44)));
