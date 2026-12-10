@@ -32,6 +32,9 @@ if [[ ${1:-} == --uninstall ]]; then
     [[ -L ~/.local/bin/$t ]] && rm ~/.local/bin/$t && echo "unlinked ~/.local/bin/$t"
   done
   rm -f ~/.local/share/applications/job-top.desktop ~/.local/share/applications/jobs.desktop ~/.local/bin/job
+  if [[ -L ~/.claude/CLAUDE.md ]]; then                # keep a copy, not a dangling link
+    cp --remove-destination "$(readlink -f ~/.claude/CLAUDE.md)" ~/.claude/CLAUDE.md && echo "unlinked ~/.claude/CLAUDE.md (kept a copy)"
+  fi
   mode=remove
 else
   mkdir -p "$skills" ~/.local/bin
@@ -44,6 +47,11 @@ else
     ln -sfn "${d%/}" "$skills/$n" && echo "linked $skills/$n"
   done
   build_job
+  # the global CLAUDE.md lives in the repo; one that is there already is kept as CLAUDE.md.bak
+  if [[ -e ~/.claude/CLAUDE.md && ! -L ~/.claude/CLAUDE.md ]] && ! cmp -s ~/.claude/CLAUDE.md "$repo/claude/CLAUDE.md"; then
+    mv ~/.claude/CLAUDE.md ~/.claude/CLAUDE.md.bak && echo "moved your ~/.claude/CLAUDE.md to CLAUDE.md.bak"
+  fi
+  ln -sfn "$repo/claude/CLAUDE.md" ~/.claude/CLAUDE.md && echo "linked ~/.claude/CLAUDE.md"
   chmod +x "$repo"/skills/*/bin/* "$repo"/hooks/*
   rm -rf ~/.local/bin/job-top "$repo/skills/job/bin"
   for t in "${tools[@]}"; do

@@ -18,7 +18,8 @@ git clone https://github.com/AO2233/myskill ~/Project/myskill
 ```
 
 `install.sh` 会把每个 `skills/<name>` 链接到 `~/.claude/skills/<name>`，把 `job` 装进 `~/.local/bin/`（有 cargo 就编译，否则下载），把 `shot`、
-`cc-peers` 链接到那里，并在 `~/.claude/settings.json` 里加上 job 和 cc-peers 的 hook（其他设置不动）。装完后新开一个 Claude Code 会话。
+`cc-peers` 链接到那里，在 `~/.claude/settings.json` 里加上 job 和 cc-peers 的 hook（其他设置不动），并把全局指令
+[`claude/CLAUDE.md`](claude/CLAUDE.md) 链接到 `~/.claude/CLAUDE.md`（原有的会保存为 `CLAUDE.md.bak`）。装完后新开一个 Claude Code 会话。
 
 ---
 

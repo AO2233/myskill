@@ -18,7 +18,9 @@ git clone https://github.com/AO2233/myskill ~/Project/myskill
 ```
 
 `install.sh` links each `skills/<name>` to `~/.claude/skills/<name>`, installs `job` into `~/.local/bin` (built with cargo, or
-downloaded), links `shot` and `cc-peers` there, and adds the job and cc-peers hooks to `~/.claude/settings.json` (your other settings are kept).
+downloaded), links `shot` and `cc-peers` there, adds the job and cc-peers hooks to `~/.claude/settings.json` (your other settings are kept), and links
+[`claude/CLAUDE.md`](claude/CLAUDE.md), the global instructions, to `~/.claude/CLAUDE.md` (an existing one is kept as
+`CLAUDE.md.bak`).
 Start a new Claude Code session afterwards.
 
 ---
