@@ -273,7 +273,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     let mut counts: Vec<(String, usize)> = vec![];
     for j in &app.jobs {
         let k = if j.asking().is_some() { "asking" } else if j.stalled() { "stalled" } else { j.state.word() };
-        if matches!(k, "running" | "asking" | "stalled" | "failed") {
+        if matches!(k, "running" | "asking" | "stalled") {
             match counts.iter_mut().find(|(n, _)| n == k) {
                 Some(c) => c.1 += 1,
                 None => counts.push((k.into(), 1)),
@@ -336,7 +336,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         }
     };
     let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(keys.width() as u16)]).areas(bottom);
-    f.render_widget(Paragraph::new(app.vitals.line()), l);
+    f.render_widget(Paragraph::new(app.vitals.line()).block(Block::default().padding(ratatui::widgets::Padding::left(1))), l);
     f.render_widget(Paragraph::new(keys), r);
 }
 
