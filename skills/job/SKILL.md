@@ -26,6 +26,7 @@ The first report line always says which, so 124 from the command and 124 from a 
 
 - **Woken**: Claude Code, OpenCode: `job wait NAME` as a background task. Elsewhere: `job wait NAME -t 540` in the foreground, repeated.
 - **Asks or stalled** is reported once: act (answer, read `job log`, ask the user), then `job wait NAME` again in the background; it waits for what comes after. When the user is to answer, start that wait in the same turn you tell them.
+- **Wait or not is your call**, whenever a job runs on after you were woken: a password, a y/N, a login code or a browser login the user must finish, a stall, an `-m` match, a `-t`/`-i` timeout, a resumed session (its waits are gone). Something to do or report afterwards: `job wait` again. Nothing to do, or a server meant to keep running: leave it. If you end a turn with a job unwatched, a Stop hook says so once; decide and end, without repeating your answer.
 - **Automatic**: background Bash and known-long commands (installs, builds, downloads, training) already become `job run -f`; the Bash description is the job name.
 - **Context**: each prompt gets one line about jobs that ended, ask or stalled, and what the user did to them since your last turn. Answer progress questions from `job ls`, not memory.
 - **Commands**: self-contained (`cd`, `source .venv/bin/activate`, `uv run`); non-interactive flags (`-y`). Pipelines fail when any part fails (`pipefail`). When the command's shell ends, anything it left running in the background is stopped: keep a server in the foreground of its job.

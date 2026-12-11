@@ -78,7 +78,7 @@ peers = f"python3 -I {repo}/hooks/cc-peers "
 ours = (job, peers, "~/.claude/skills/job/bin/job hook ", "python3 -I ~/.claude/skills/job/bin/job-hook ", "python3 -I ~/.claude/skills/job/job.py hook ", "python3 -I ~/Project/cc-peers/cc-peers ",
         "python3 -I ~/.claude/skills/peers/bin/cc-peers ")  # older ones replaced
 want = {"PreToolUse": ("Bash", [job + "pre"]), "SessionStart": (None, [job + "session", peers + "session"]),
-        "UserPromptSubmit": (None, [job + "prompt", peers + "prompt"])}
+        "UserPromptSubmit": (None, [job + "prompt", peers + "prompt"]), "Stop": (None, [job + "stop"])}
 hooks = cfg.setdefault("hooks", {})
 for event, (matcher, cmds) in want.items():
     groups = []

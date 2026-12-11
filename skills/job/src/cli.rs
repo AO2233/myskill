@@ -96,7 +96,10 @@ fn parse_run(a: &RunArgs) -> Res<(String, String, bool)> {
 
 pub fn run(a: RunArgs) -> Res<i32> {
     let (name, cmd, follow) = parse_run(&a)?;
-    start(&name, &cmd, a.id, a.session, follow)
+    // a job the agent starts itself belongs to its session too, not only the ones the hook rewrote
+    let session = a.session.or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok().map(|s| s.chars().take(8).collect())
+        .filter(|s: &String| !s.is_empty() && core::actor() != "user"));
+    start(&name, &cmd, a.id, session, follow)
 }
 
 fn start(name: &str, cmd: &str, id: Option<String>, session: Option<String>, follow: bool) -> Res<i32> {

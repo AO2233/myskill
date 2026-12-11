@@ -13,4 +13,4 @@
 
 - 长任务、需要我（用户）了解进度的任务、可能要我输入的任务（sudo、密码、确认），都用 `job run`，方便我在 `job top` 里旁观和接管。
 - job 里的命令完整、实时地输出（不加 `| tail`、`| grep`、`-q`、`> /dev/null`，有 `-v` / `--progress` 就打开），让我在终端里看到全过程；你要省上下文，就在读的时候截取（`job wait -n N`、`job log NAME -n N`、`job log NAME | grep …`），不要在命令里截。
-- 等待用 `job wait NAME`（放后台）；进度问题看 `job ls`；停止用 `job stop`，不要手动 kill job 的进程。
+- 等待用 `job wait NAME`（放后台）；它只唤醒一次，醒来后任务还在跑的（等我输入、确认、登录，或卡住、匹配到输出），由你判断：后面还有事要做或要汇报，就在同一回合再挂一个，不需要就不挂；进度问题看 `job ls`；停止用 `job stop`，不要手动 kill job 的进程。

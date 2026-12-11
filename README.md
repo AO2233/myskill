@@ -120,6 +120,8 @@ ETA strings. Scripts can say it exactly with lines like `::job progress 3 10 fil
 - Claude's background Bash commands, and foreground ones known to take long (installs, builds, downloads,
   `git clone`, training), become jobs even if Claude forgets to use `job` (`JOB_NO_WRAP=1` turns it off).
 - Each new prompt tells Claude in one line what changed with its jobs since its last turn.
+- When Claude ends a turn while one of its jobs runs on with nothing to wake it, it is reminded once; waiting or not stays
+  its decision.
 - Status line: `job hook statusline` prints one colored line of live and just-ended jobs (set `"refreshInterval": 10`
   on `statusLine` so it keeps moving while Claude is idle).
 

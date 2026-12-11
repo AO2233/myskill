@@ -1,12 +1,13 @@
-//! `job hook pre|session|prompt|statusline`: Claude Code's side of job. Reads hook JSON on stdin.
+//! `job hook pre|session|prompt|stop|statusline`: Claude Code's side of job. Reads hook JSON on stdin.
 //!
 //!   pre         PreToolUse(Bash): background commands and ones known to take long become `job run -f`
 //!   session     SessionStart: one line with this project's live jobs
 //!   prompt      UserPromptSubmit: one line with what changed since the last prompt, or nothing
+//!   stop        Stop: one reminder of running jobs that nothing will wake the agent for; waiting stays its choice
 //!   statusline  one colored line of live and just-ended jobs
 //!
 //! A hook must never break Claude Code: errors go to errors.log, it prints nothing and exits 0. JOB_NO_WRAP=1 turns
-//! rewriting off. Writes only its own cursors, hooks/<session>.json.
+//! rewriting off. Writes only its own files, hooks/<session>.json and hooks/<session>.told.json.
 
 use crate::core::{self, now, EventReader, Job, State};
 use crate::words::{dur, exit_words, glyph, slug_cut, summary, tilde};
@@ -53,6 +54,7 @@ pub fn main(what: &str) -> i32 {
             "pre" => pre(&data),
             "session" => session(&data),
             "prompt" => prompt(&data),
+            "stop" => stop(&data),
             _ => Err(format!("unknown hook {what}")),
         }
     });
@@ -255,6 +257,7 @@ fn session(data: &Value) -> Result<(), String> {
     let here = here_of(data);
     let (t, rs) = readers(session, true);
     save(session, t, &rs);
+    let _ = std::fs::remove_file(told_path(session)); // waits of an earlier process are gone: remind again
     let sid: String = session.chars().take(8).collect();
     let js: Vec<Job> = core::jobs(None).into_iter()
         .filter(|j| j.state.live() && (j.project == here || (!sid.is_empty() && j.meta.session.as_deref() == Some(&sid))))
@@ -316,6 +319,55 @@ fn prompt(data: &Value) -> Result<(), String> {
         let short: String = line.chars().take(600).collect();
         println!("{short}{}", if line.chars().count() > 600 { " …" } else { "" });
     }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ the turn ends
+fn told_path(session: &str) -> PathBuf {
+    cursor_path(session).with_extension("told.json")
+}
+
+/// Does a background task's command name this job (`job wait NAME`, `job run -f --id ID`, a loop over `job log NAME`)?
+fn names_job(cmd: &str, j: &Job) -> bool {
+    cmd.split(|c: char| !(c.is_alphanumeric() || "-_.".contains(c))).any(|w| w == j.id || w == j.name())
+}
+
+/// A job of this session still runs and no background task follows it: its end, or the user's answer, would go
+/// unnoticed. Said once per job and state, and never twice in a row, so deciding not to wait costs nothing more.
+fn stop(data: &Value) -> Result<(), String> {
+    let session = s(data, "session_id");
+    let active = data.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+    let Some(tasks) = data.get("background_tasks").and_then(Value::as_array) else { return Ok(()) };
+    if session.is_empty() || active {
+        return Ok(());
+    }
+    let cmds: Vec<&str> = tasks.iter().filter(|t| s(t, "status") == "running").map(|t| s(t, "command")).collect();
+    let sid: String = session.chars().take(8).collect();
+    let mut told: BTreeMap<String, String> = core::read_json(&told_path(session)).ok().flatten().unwrap_or_default();
+    let mut left = vec![];
+    for j in core::jobs(None) {
+        if !j.state.live() || j.meta.session.as_deref() != Some(&sid) || cmds.iter().any(|c| names_job(c, &j)) {
+            continue;
+        }
+        let standing = j.asking().is_some() || j.stalled();
+        if !standing && crate::progress::serves(&j.meta.cmd) {
+            continue;
+        }
+        let key = format!("{:?} {:?}", j.status.asking_since.filter(|_| j.asking().is_some()), j.status.stalled_since);
+        if told.get(&j.id) != Some(&key) {
+            left.push(format!("{} ({})", j.name(), summary(&j)));
+            told.insert(j.id.clone(), key);
+        }
+    }
+    if left.is_empty() {
+        return Ok(());
+    }
+    let _ = std::fs::create_dir_all(core::home().join("hooks"));
+    core::write_json(&told_path(session), &told)?;
+    println!("{}", json!({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": format!(
+        "Still running, and nothing will wake you for: {}. Your call: if you have something to do when it ends, or once \
+the user has answered it, run `job wait NAME` as a background task; if not, just end. Don't repeat your answer.",
+        left.join(" · "))}}));
     Ok(())
 }
 

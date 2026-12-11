@@ -34,6 +34,7 @@ in v2 and were cut: agents rarely used them and they were most of the bugs).
 | what a command leaves behind | stopped when its shell ends (SIGTERM, SIGKILL after 3 s); on Linux the recorder is a subreaper, so daemonized children are found too |
 | `job stop` | idempotent; returns when the end is recorded and none of the job's processes remain |
 | notifications | none: the prompt hook tells the agent, `job top` shows the user |
+| unwatched jobs | `job hook stop` reminds the agent once per job and state when a turn ends and no background task names the job; it never blocks: whether to wait is the agent's decision |
 | hook | `job hook pre` rewrites background Bash and known-long commands into `job run -f`; `JOB_NO_WRAP=1` turns it off |
 
 ## Programs
@@ -47,7 +48,7 @@ There is one: `job`. Its hidden subcommands are run by job itself:
 | `job wait` | for the caller | `seen.json` |
 | `job stop` | for the caller | `stop.json`, appends `stop` |
 | `job send`, `rm` | for the caller | appends `send`, `removed` (`rm` deletes the job's directory) |
-| `job hook pre|session|prompt|statusline` | for Claude Code | `hooks/<session>.json` (its cursors in the events) |
+| `job hook pre|session|prompt|stop|statusline` | for Claude Code | `hooks/<session>.json` (its cursors in the events), `hooks/<session>.told.json` (what stop reminded of) |
 | `job top` | for the user | nothing |
 
 ## Files
@@ -57,6 +58,7 @@ There is one: `job`. Its hidden subcommands are run by job itself:
   errors.log              errors caught at a boundary (hooks, the recorder)
   run/tmux.conf
   hooks/<session>.json    the prompt hook's cursors
+  hooks/<session>.told.json  jobs the stop hook reminded of, and in which state
   projects/<project>/
     events                JSONL, append-only under events.lock; rotated at 4 MiB to events.1
     <id>/meta.json        id, name, cmd, cwd, shell, created, session, by

@@ -103,6 +103,7 @@ job 以 `pipefail` 运行（`make | tail` 里 make 失败就算失败）；它�
 
 - 即使 Claude 忘了用 `job`，它的后台 Bash 命令，以及已知耗时的前台命令（安装、编译、下载、`git clone`、训练），也会自动变成 job（`JOB_NO_WRAP=1` 关闭）。
 - 每次你发新消息时，Claude 会收到一行提示，说明自上一轮以来它的 job 有什么变化。
+- Claude 结束一轮时，如果它的 job 还在跑、又没有东西会唤醒它，会收到一次提醒；要不要等由它自己决定。
 - 状态栏：`job hook statusline` 输出一行彩色的运行中和刚结束的 job（在 `statusLine` 上设 `"refreshInterval": 10`，Claude 空闲时也会刷新）。
 
 ### job top

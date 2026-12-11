@@ -32,7 +32,7 @@ class Env:
         self.home = os.path.join(self.tmp, "home")
         self.sock = "job-test-" + secrets.token_hex(3)
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith("JOB_") and k not in ("CLAUDECODE", "TMUX", "TMUX_PANE", "CODEX_THREAD_ID")}
+                    if not k.startswith("JOB_") and k not in ("CLAUDECODE", "TMUX", "TMUX_PANE", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")}
         self.env.update(JOB_HOME=self.home, JOB_TMUX_SOCKET=self.sock, JOB_POLL="0.25", JOB_NO_SYSTEMD="1", JOB_STALL="60", SHELL="/bin/bash")
         self.env.update(extra)
 
@@ -443,6 +443,48 @@ class Hook(Base):
         self.assertIn("✗ news exit 1", r.stdout)
         r = self.hook("prompt", data)
         self.assertEqual(r.stdout, "")
+
+    def stop_hook(self, *commands, **more):
+        tasks = [{"id": str(i), "type": "shell", "status": "running", "command": c} for i, c in enumerate(commands)]
+        r = self.hook("stop", {"session_id": "abcdef123", "cwd": self.p, "background_tasks": tasks, **more})
+        self.assertEqual(r.returncode, 0)
+        return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"] if r.stdout else ""
+
+    def own_job(self, name, cmd):
+        r = self.e.job("run", name, "--", cmd, cwd=self.p, CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="abcdef123")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_stop_reminds_once(self):
+        self.own_job("long", "sleep 30")
+        self.assertEqual(self.stop_hook("job wait long -n 20"), "")
+        self.assertEqual(self.stop_hook(stop_hook_active=True), "")
+        self.assertIn("long (", self.stop_hook("job wait longer"))
+        self.assertEqual(self.stop_hook(), "")
+        self.hook("session", {"session_id": "abcdef123", "cwd": self.p})     # resumed: the waits are gone
+        self.assertIn("long (", self.stop_hook())
+        self.e.job("stop", "long", cwd=self.p)
+
+    def test_stop_reminds_again_for_a_new_question(self):
+        self.own_job("ask", "read -p 'Password: ' a; read -p 'Continue? [y/N] ' b; sleep 30")
+        self.assertEqual(self.wait("ask").returncode, 124)
+        self.assertIn("Password", self.stop_hook())
+        self.assertEqual(self.stop_hook(), "")
+        self.e.job("send", "ask", "x", cwd=self.p)
+        self.assertIn("Continue?", self.wait("ask").stdout)
+        self.assertIn("Continue?", self.stop_hook())
+        self.e.job("stop", "ask", cwd=self.p)
+
+    def test_stop_quiet(self):
+        self.run_job("other", "sleep 30")                                     # not this session's
+        self.own_job("srv", "sleep 30 # --port 80")                           # a server is meant to keep running
+        self.own_job("short", "true")
+        self.wait("short")
+        self.assertEqual(self.stop_hook(), "")
+        for data in ("", "not json", json.dumps({"session_id": "abcdef123"})):
+            r = self.hook("stop", data)
+            self.assertEqual((r.returncode, r.stdout), (0, ""))
+        for n in ("other", "srv"):
+            self.e.job("stop", n, cwd=self.p)
 
     def test_statusline(self):
         self.run_job("sl", "sleep 30")
